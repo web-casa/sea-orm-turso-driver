@@ -18,6 +18,12 @@
 //!   built-in `seaql_migrations.applied_at -> i64` support.
 //! - Includes optional `vector` helpers for Turso native `F32_BLOB(N)` similarity search and
 //!   lightweight `schema` introspection helpers (`has_table`, `has_column`, `has_index`).
+//!
+//! # Transaction Guidance
+//! - Prefer [`TursoDatabase::connect_with_handle`] + [`TursoHandle::with_transaction`] so
+//!   `BEGIN`/`COMMIT` errors are always surfaced as `Result::Err`.
+//! - Keep every open `DatabaseTransaction` on the Tokio task that started it (do not move an
+//!   open transaction across `tokio::spawn`).
 
 pub mod convert;
 pub mod driver;

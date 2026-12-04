@@ -8,6 +8,7 @@
 #[derive(Debug, PartialEq, Eq)]
 enum LexItem<'a> {
     Word(&'a str),
+    QuotedIdent(&'a str),
     LParen,
     RParen,
     Semicolon,
@@ -44,34 +45,43 @@ fn lex_sql(sql: &str) -> Vec<LexItem<'_>> {
             i = (i + 2).min(len);
             continue;
         }
-        // Quoted strings / identifiers: '...', "...", `...`
+        // Quoted strings ('...') vs quoted identifiers ("...", `...`)
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
+            let content_start = i;
+            let mut content_end = len;
             while i < len {
                 if bytes[i] == quote {
                     if i + 1 < len && bytes[i + 1] == quote {
                         i += 2; // escaped doubled quote
                         continue;
                     }
+                    content_end = i;
                     i += 1;
                     break;
                 }
                 i += 1;
             }
-            items.push(LexItem::Other);
+            if quote == b'\'' {
+                items.push(LexItem::Other);
+            } else {
+                items.push(LexItem::QuotedIdent(&sql[content_start..content_end]));
+            }
             continue;
         }
         // Bracketed SQLite identifier: [...]
         if b == b'[' {
             i += 1;
+            let content_start = i;
             while i < len && bytes[i] != b']' {
                 i += 1;
             }
+            let content_end = i;
             if i < len {
                 i += 1;
             }
-            items.push(LexItem::Other);
+            items.push(LexItem::QuotedIdent(&sql[content_start..content_end]));
             continue;
         }
         if b == b'(' {
@@ -162,7 +172,7 @@ pub(crate) fn has_multiple_statements(sql: &str) -> bool {
                     stmt_words.clear();
                 }
             }
-            LexItem::LParen | LexItem::RParen | LexItem::Other => {
+            LexItem::QuotedIdent(_) | LexItem::LParen | LexItem::RParen | LexItem::Other => {
                 current_has_token = true;
             }
         }
@@ -342,7 +352,7 @@ pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
                     stmt_words.clear();
                 }
             }
-            LexItem::LParen | LexItem::RParen | LexItem::Other => {
+            LexItem::QuotedIdent(_) | LexItem::LParen | LexItem::RParen | LexItem::Other => {
                 if !in_trigger_body {
                     at_stmt_start = false;
                 }
@@ -380,9 +390,16 @@ pub(crate) fn is_upsert_statement(sql: &str) -> bool {
     false
 }
 
-/// Returns `true` when the SQL references `seaql_migrations` (unquoted or quoted).
+/// Returns `true` when the SQL lexically references the `seaql_migrations` table identifier
+/// (unquoted, double-quoted, backtick-quoted, or bracket-quoted), ignoring comments, string
+/// literals, and unrelated table names that merely contain `seaql_migrations` as a substring.
 pub(crate) fn mentions_seaql_migrations(sql: &str) -> bool {
-    sql.to_ascii_lowercase().contains("seaql_migrations")
+    lex_sql(sql).into_iter().any(|item| match item {
+        LexItem::Word(ident) | LexItem::QuotedIdent(ident) => {
+            ident.eq_ignore_ascii_case("seaql_migrations")
+        }
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -478,6 +495,28 @@ mod tests {
         ));
         assert!(!is_upsert_statement(
             "INSERT INTO kv (k, v) VALUES ('a', '1')"
+        ));
+    }
+
+    #[test]
+    fn seaql_migrations_detection_uses_exact_lexical_identifiers() {
+        assert!(mentions_seaql_migrations(
+            "SELECT \"version\", \"applied_at\" FROM \"seaql_migrations\""
+        ));
+        assert!(mentions_seaql_migrations(
+            "SELECT version, applied_at FROM seaql_migrations"
+        ));
+        assert!(mentions_seaql_migrations(
+            "SELECT * FROM [seaql_migrations]"
+        ));
+        assert!(!mentions_seaql_migrations(
+            "SELECT applied_at FROM my_seaql_migrations_archive"
+        ));
+        assert!(!mentions_seaql_migrations(
+            "-- mentions seaql_migrations in comment\nSELECT applied_at FROM audit_logs"
+        ));
+        assert!(!mentions_seaql_migrations(
+            "SELECT 'seaql_migrations' AS tag, applied_at FROM audit_logs"
         ));
     }
 }

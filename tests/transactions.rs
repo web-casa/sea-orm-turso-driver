@@ -470,3 +470,58 @@ async fn raw_manual_tx_control_sql_is_rejected_and_upsert_does_not_return_stale_
     let actual_k3_id: i32 = k3_row.try_get("", "id").expect("k3 id");
     assert_eq!(upsert_insert.last_insert_id(), actual_k3_id as u64);
 }
+
+#[tokio::test]
+async fn multi_statement_with_params_and_multi_statement_query_are_rejected() {
+    let (db, _handle) = setup_kv_db(TursoConnectOptions::in_memory()).await;
+
+    let exec_err = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO kv (k, v) VALUES (?1, 'a'); INSERT INTO kv (k, v) VALUES ('b', '2')",
+            ["k1".into()],
+        ))
+        .await
+        .expect_err("multi-statement execute with params must fail");
+    assert!(
+        exec_err
+            .to_string()
+            .contains("Multi-statement SQL with bound parameters"),
+        "unexpected error: {exec_err}"
+    );
+
+    let query_err = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT 1; SELECT 2".to_string(),
+        ))
+        .await
+        .expect_err("multi-statement query must fail");
+    assert!(
+        query_err
+            .to_string()
+            .contains("Multi-statement SQL is not supported in query"),
+        "unexpected error: {query_err}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_nested_begin_still_commits_outer_transaction_cleanly() {
+    let (db, handle) = setup_kv_db(TursoConnectOptions::in_memory()).await;
+
+    let outer = db.begin().await.expect("outer begin");
+    outer
+        .execute_unprepared("INSERT INTO kv (k, v) VALUES ('outer_ok', '1')")
+        .await
+        .expect("outer insert");
+
+    // Attempt a nested begin wrapped in an immediately-expiring timeout; whether it finishes
+    // or gets cancelled mid-flight, outer commit MUST still persist 'outer_ok' and release depth.
+    if let Ok(Ok(inner)) = tokio::time::timeout(Duration::from_nanos(1), outer.begin()).await {
+        drop(inner);
+    }
+
+    outer.commit().await.expect("outer commit");
+    assert_eq!(handle.active_tx_depth(), 0);
+    assert_eq!(list_keys(&db).await, vec!["outer_ok"]);
+}

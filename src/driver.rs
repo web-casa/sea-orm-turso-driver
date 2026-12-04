@@ -155,6 +155,12 @@ async fn configure_connection(
 
 /// Companion handle returned by [`TursoDatabase::connect_with_handle`] for inspecting
 /// transaction lifecycle errors and running checked transactions.
+///
+/// # Task Affinity
+/// Because Sea-ORM's `ProxyDatabaseTrait` does not pass a per-transaction handle token, an open
+/// `DatabaseTransaction` is bound to the Tokio task (`tokio::task::try_id()`) that started it.
+/// Always keep a transaction within the task that opened it—do not move an open
+/// `DatabaseTransaction` across `tokio::spawn`.
 #[derive(Clone, Debug)]
 pub struct TursoHandle {
     coordinator: Arc<TxCoordinator>,
@@ -231,6 +237,12 @@ impl TursoProxyDriver {
         sql: &str,
         params: Vec<TursoValue>,
     ) -> Result<Vec<ProxyRow>, DbErr> {
+        if has_multiple_statements(sql) {
+            return Err(DbErr::Custom(
+                "Multi-statement SQL is not supported in query(); execute statements individually"
+                    .to_string(),
+            ));
+        }
         let is_mig = mentions_seaql_migrations(sql);
         let mut stmt = conn.prepare(sql).await.map_err(|e| {
             DbErr::Query(RuntimeErr::Internal(format!(
@@ -265,7 +277,12 @@ impl TursoProxyDriver {
         sql: &str,
         params: Vec<TursoValue>,
     ) -> Result<ProxyExecResult, DbErr> {
-        if params.is_empty() && has_multiple_statements(sql) {
+        if has_multiple_statements(sql) {
+            if !params.is_empty() {
+                return Err(DbErr::Custom(
+                    "Multi-statement SQL with bound parameters is not supported; execute statements individually".to_string(),
+                ));
+            }
             conn.execute_batch(sql).await.map_err(|e| {
                 DbErr::Exec(RuntimeErr::Internal(format!(
                     "Turso execute_batch failed: {e}"

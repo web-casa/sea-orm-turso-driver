@@ -217,6 +217,7 @@ pub enum DatabaseTarget {
 #[derive(Debug, Clone)]
 pub struct TursoConnectOptions {
     pub(crate) raw_url: String,
+    pub(crate) explicit_path: Option<PathBuf>,
     pub(crate) create_dir_if_missing: bool,
     pub(crate) journal_mode: JournalMode,
     pub(crate) synchronous: SynchronousMode,
@@ -242,6 +243,7 @@ impl TursoConnectOptions {
     pub fn new(url_or_path: impl Into<String>) -> Self {
         Self {
             raw_url: url_or_path.into(),
+            explicit_path: None,
             create_dir_if_missing: true,
             journal_mode: JournalMode::Wal,
             synchronous: SynchronousMode::Normal,
@@ -310,6 +312,10 @@ impl TursoConnectOptions {
 
     /// Optional hint to run file-backed Turso operations inside `tokio::task::block_in_place`
     /// when running on a multi-threaded Tokio runtime (default: `false`).
+    ///
+    /// Only enable this when profiling confirms local disk I/O is starving Tokio worker threads
+    /// on a multi-threaded runtime; it is automatically ignored for in-memory databases and
+    /// current-thread runtimes.
     pub fn block_in_place(mut self, enabled: bool) -> Self {
         self.block_in_place = enabled;
         self
@@ -328,6 +334,10 @@ impl TursoConnectOptions {
     }
 
     /// Register a per-column value kind hint (case-insensitive column name).
+    ///
+    /// Note: because Turso statement metadata does not currently expose source table names,
+    /// column hints match by column name across queries on this connection. Prefer distinct
+    /// SQLite DDL column types (e.g. `BIGINT`, `DECIMAL(10, 2)`) where possible.
     pub fn column_type_hint(
         mut self,
         column_name: impl Into<String>,
@@ -347,6 +357,16 @@ impl TursoConnectOptions {
 
     /// Parse and validate the configured URL/path into a [`DatabaseTarget`].
     pub fn resolve_target(&self) -> Result<DatabaseTarget, TursoDriverError> {
+        if let Some(path) = &self.explicit_path {
+            if path.as_os_str().is_empty() {
+                return Err(TursoDriverError::InvalidConfig {
+                    field: "url",
+                    reason: "Database path must not be empty".to_string(),
+                });
+            }
+            return Ok(DatabaseTarget::File(path.clone()));
+        }
+
         let trimmed = self.raw_url.trim();
         if trimmed.is_empty() {
             return Err(TursoDriverError::InvalidConfig {
@@ -355,17 +375,63 @@ impl TursoConnectOptions {
             });
         }
 
-        // Strip query string (?mode=rwc&cache=shared etc.)
-        let without_query = trimmed.split('?').next().unwrap_or(trimmed).trim();
+        // Reject unsupported remote/network schemes immediately rather than silently creating
+        // a local file with the same name.
+        if let Some(scheme_end) = trimmed.find("://") {
+            let scheme = &trimmed[..scheme_end];
+            if !scheme.eq_ignore_ascii_case("sqlite")
+                && !scheme.eq_ignore_ascii_case("turso")
+                && !scheme.eq_ignore_ascii_case("file")
+            {
+                return Err(TursoDriverError::InvalidConfig {
+                    field: "url",
+                    reason: format!(
+                        "Unsupported database URL scheme '{scheme}://': sea-orm-turso-driver is an embedded local Turso driver and does not accept remote URLs"
+                    ),
+                });
+            }
+        }
 
-        let normalized = without_query
-            .strip_prefix("sqlite://")
-            .or_else(|| without_query.strip_prefix("turso://"))
-            .or_else(|| without_query.strip_prefix("sqlite:"))
-            .or_else(|| without_query.strip_prefix("turso:"))
-            .unwrap_or(without_query);
+        let has_scheme = trimmed.contains("://")
+            || trimmed.starts_with("sqlite:")
+            || trimmed.starts_with("turso:")
+            || trimmed.starts_with("file:")
+            || trimmed.starts_with(":memory:");
 
-        if normalized == ":memory:" || normalized.eq_ignore_ascii_case("memory") {
+        // Only split URI query strings (?mode=memory&cache=shared) for URL-style inputs so
+        // bare filesystem paths containing '?' are not silently truncated.
+        let (without_query, query_str) = if has_scheme {
+            match trimmed.split_once('?') {
+                Some((base, q)) => (base.trim(), Some(q)),
+                None => (trimmed, None),
+            }
+        } else {
+            (trimmed, None)
+        };
+
+        let is_mode_memory = query_str.is_some_and(|q| {
+            q.split('&')
+                .any(|kv| kv.trim().eq_ignore_ascii_case("mode=memory"))
+        });
+
+        let (scheme_prefix, normalized) =
+            if let Some(rest) = without_query.strip_prefix("sqlite://") {
+                (Some("sqlite://"), rest)
+            } else if let Some(rest) = without_query.strip_prefix("turso://") {
+                (Some("turso://"), rest)
+            } else if let Some(rest) = without_query.strip_prefix("file://") {
+                (Some("file://"), rest)
+            } else if let Some(rest) = without_query.strip_prefix("sqlite:") {
+                (Some("sqlite:"), rest)
+            } else if let Some(rest) = without_query.strip_prefix("turso:") {
+                (Some("turso:"), rest)
+            } else if let Some(rest) = without_query.strip_prefix("file:") {
+                (Some("file:"), rest)
+            } else {
+                (None, without_query)
+            };
+
+        if is_mode_memory || normalized.eq_ignore_ascii_case(":memory:") {
             return Ok(DatabaseTarget::InMemory);
         }
 
@@ -374,6 +440,26 @@ impl TursoConnectOptions {
                 field: "url",
                 reason: format!("Database URL '{}' does not contain a path", self.raw_url),
             });
+        }
+
+        // Guard against remote host-like authorities such as `turso://my-db.turso.io`,
+        // `turso://user@host/db`, or `turso://host:8080/db` being treated as a local filename.
+        if matches!(scheme_prefix, Some("turso://" | "sqlite://" | "file://")) {
+            let looks_like_remote = normalized.contains("://")
+                || normalized.contains('@')
+                || (!normalized.starts_with('/')
+                    && !normalized.starts_with('.')
+                    && (normalized.contains(':')
+                        || normalized.to_ascii_lowercase().contains(".turso.io")));
+            if looks_like_remote {
+                return Err(TursoDriverError::InvalidConfig {
+                    field: "url",
+                    reason: format!(
+                        "Remote Turso/SQLite URL '{}' is not supported by this embedded local driver; use a local path such as 'sqlite:///path/to/db.sqlite' or ':memory:'",
+                        self.raw_url
+                    ),
+                });
+            }
         }
 
         Ok(DatabaseTarget::File(PathBuf::from(normalized)))
@@ -437,13 +523,15 @@ impl From<String> for TursoConnectOptions {
 
 impl From<&Path> for TursoConnectOptions {
     fn from(value: &Path) -> Self {
-        Self::new(value.to_string_lossy().into_owned())
+        Self::from(value.to_path_buf())
     }
 }
 
 impl From<PathBuf> for TursoConnectOptions {
     fn from(value: PathBuf) -> Self {
-        Self::new(value.to_string_lossy().into_owned())
+        let mut opts = Self::new(String::new());
+        opts.explicit_path = Some(value);
+        opts
     }
 }
 
@@ -458,12 +546,44 @@ mod tests {
             "sqlite::memory:",
             "turso::memory:",
             "sqlite::memory:?cache=shared",
+            "file:shared_mem?mode=memory&cache=shared",
         ] {
             assert_eq!(
                 TursoConnectOptions::new(mem)
                     .resolve_target()
                     .expect("memory"),
                 DatabaseTarget::InMemory
+            );
+        }
+
+        // Bare filename "memory" must be treated as a real file, NOT an in-memory database.
+        assert_eq!(
+            TursoConnectOptions::new("memory")
+                .resolve_target()
+                .expect("file named memory"),
+            DatabaseTarget::File(PathBuf::from("memory"))
+        );
+
+        // PathBuf preserves exact filesystem paths without URL/query stripping.
+        assert_eq!(
+            TursoConnectOptions::from(PathBuf::from("/tmp/data?v1.db"))
+                .resolve_target()
+                .expect("exact pathbuf"),
+            DatabaseTarget::File(PathBuf::from("/tmp/data?v1.db"))
+        );
+
+        // Remote URLs must be rejected explicitly rather than creating a local file.
+        for remote in [
+            "libsql://my-db-org.turso.io",
+            "https://my-db-org.turso.io",
+            "wss://my-db-org.turso.io",
+            "turso://my-db-org.turso.io",
+            "turso://user:pass@localhost:8080/db",
+            "postgres://localhost/app",
+        ] {
+            assert!(
+                TursoConnectOptions::new(remote).resolve_target().is_err(),
+                "remote URL '{remote}' must be rejected"
             );
         }
 

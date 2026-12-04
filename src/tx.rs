@@ -17,7 +17,7 @@
 //! 6. Top-level transaction release is fail-closed: `owner` is only cleared once `COMMIT`/`ROLLBACK`
 //!    succeeds or `conn.is_autocommit()` confirms no open transaction remains on the connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -59,8 +59,11 @@ pub(crate) struct TxSlot {
     pub(crate) active_non_tx_ops: u32,
     /// Per-task stack of failed `begin()` errors (prevents silent autocommit fallback or foreign rollback).
     pub(crate) failed_begins: HashMap<TaskKey, Vec<String>>,
-    /// Per-task last transaction lifecycle error (`BEGIN` / `COMMIT` / `ROLLBACK`).
-    pub(crate) last_tx_errors: HashMap<TaskKey, String>,
+    /// Per-task count of cancelled nested `SAVEPOINT` `begin()` futures.
+    /// Consumed ONLY by `start_rollback` so an orphaned cancellation can never short-circuit an outer `COMMIT`.
+    pub(crate) cancelled_nested_begins: HashMap<TaskKey, u32>,
+    /// Bounded FIFO queue of per-task last transaction lifecycle errors (`BEGIN` / `COMMIT` / `ROLLBACK`).
+    pub(crate) last_tx_errors: VecDeque<(TaskKey, String)>,
 }
 
 impl TxSlot {
@@ -82,13 +85,37 @@ impl TxSlot {
             .and_then(|stack| stack.last().cloned())
     }
 
-    fn set_last_tx_error(&mut self, key: TaskKey, msg: String) {
-        if self.last_tx_errors.len() >= MAX_LAST_TX_ERRORS
-            && !self.last_tx_errors.contains_key(&key)
-        {
-            self.last_tx_errors.clear();
+    fn push_cancelled_nested_begin(&mut self, key: TaskKey) {
+        *self.cancelled_nested_begins.entry(key).or_insert(0) += 1;
+    }
+
+    fn pop_cancelled_nested_begin(&mut self, key: TaskKey) -> bool {
+        if let Some(count) = self.cancelled_nested_begins.get_mut(&key) {
+            if *count > 0 {
+                *count -= 1;
+                if *count == 0 {
+                    self.cancelled_nested_begins.remove(&key);
+                }
+                return true;
+            }
         }
-        self.last_tx_errors.insert(key, msg);
+        false
+    }
+
+    fn set_last_tx_error(&mut self, key: TaskKey, msg: String) {
+        self.remove_last_tx_error(key);
+        if self.last_tx_errors.len() >= MAX_LAST_TX_ERRORS {
+            self.last_tx_errors.pop_front();
+        }
+        self.last_tx_errors.push_back((key, msg));
+    }
+
+    fn remove_last_tx_error(&mut self, key: TaskKey) -> Option<String> {
+        if let Some(pos) = self.last_tx_errors.iter().position(|(k, _)| *k == key) {
+            self.last_tx_errors.remove(pos).map(|(_, msg)| msg)
+        } else {
+            None
+        }
     }
 }
 
@@ -143,7 +170,7 @@ impl TxCoordinator {
     pub(crate) fn take_last_tx_error(&self) -> Option<String> {
         let key = TaskKey::current();
         let mut slot = self.lock_slot();
-        slot.last_tx_errors.remove(&key)
+        slot.remove_last_tx_error(key)
     }
 
     pub(crate) fn record_tx_error(&self, key: TaskKey, msg: String) {
@@ -167,6 +194,7 @@ impl TxCoordinator {
                     slot.depth = 0;
                     slot.pending_savepoint_rollbacks = 0;
                     slot.pending_top_rollback = None;
+                    slot.cancelled_nested_begins.remove(&key);
                 } else {
                     // Fail-closed: keep `pending_top_rollback` armed so no other caller can
                     // acquire a connection that still has an open transaction.
@@ -348,7 +376,8 @@ impl TxCoordinator {
                     slot.owner = Some(key);
                     slot.depth = 1;
                     slot.pending_savepoint_rollbacks = 0;
-                    slot.last_tx_errors.remove(&key);
+                    slot.cancelled_nested_begins.remove(&key);
+                    slot.remove_last_tx_error(key);
                     Action::StartTopLevel(gen_id)
                 } else {
                     // Register wakeup BEFORE dropping std::sync::Mutex to prevent lost wakeups.
@@ -453,7 +482,7 @@ impl TxCoordinator {
             }
             // Clear any earlier unrelated tx error so `with_transaction` only sees errors
             // produced by THIS commit lifecycle call.
-            slot.last_tx_errors.remove(&key);
+            slot.remove_last_tx_error(key);
         }
 
         let conn = self.writer_conn.lock().await;
@@ -528,7 +557,7 @@ impl TxCoordinator {
             if slot.owner != Some(key) || slot.depth == 0 {
                 return;
             }
-            slot.last_tx_errors.remove(&key);
+            slot.remove_last_tx_error(key);
         }
 
         let conn = self.writer_conn.lock().await;
@@ -581,6 +610,9 @@ impl TxCoordinator {
         let key = TaskKey::current();
         let spawn_top_rollback = {
             let mut slot = self.lock_slot();
+            if slot.pop_cancelled_nested_begin(key) {
+                return;
+            }
             if slot.pop_failed_begin(key).is_some() {
                 return;
             }
@@ -598,6 +630,11 @@ impl TxCoordinator {
                         .keys()
                         .any(|k| matches!(k, TaskKey::Thread(_)));
                 if !foreign_thread_drop_is_unambiguous {
+                    tracing::debug!(
+                        ?key,
+                        owner = ?slot.owner,
+                        "Ignoring DatabaseTransaction::drop from non-owning Tokio task"
+                    );
                     return;
                 }
             }
@@ -737,12 +774,10 @@ impl Drop for PendingBeginGuard<'_> {
                     false
                 }
             } else if self.nested_in_progress {
-                // Prevent the immediately following inner DatabaseTransaction::drop from
-                // mistakenly rolling back the outer transaction.
-                slot.push_failed_begin(
-                    self.key,
-                    "Nested SAVEPOINT begin() future was cancelled".to_string(),
-                );
+                // Track in a dedicated `start_rollback`-only counter so the immediately following
+                // inner DatabaseTransaction::drop does not roll back the outer transaction, while
+                // guaranteeing an orphaned entry can NEVER short-circuit an outer COMMIT or query.
+                slot.push_cancelled_nested_begin(self.key);
                 false
             } else {
                 false
