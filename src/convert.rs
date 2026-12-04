@@ -142,13 +142,20 @@ pub(crate) fn sea_value_to_turso(val: &SeaValue) -> Result<TursoValue, DbErr> {
     Ok(out)
 }
 
+/// Statement-level lexical hints passed during row decoding.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RowDecodeContext {
+    pub(crate) is_seaql_migrations: bool,
+    pub(crate) is_schema_probe: bool,
+}
+
 /// Convert a single Turso row into a Sea-ORM [`ProxyRow`] using statement column metadata
 /// (`decl_type`) and explicit [`TypeMappingConfig`] disambiguation hints.
 pub(crate) fn turso_row_to_proxy_row(
     columns: &[Column],
     row: &turso::Row,
     cfg: &TypeMappingConfig,
-    is_seaql_migrations: bool,
+    ctx: RowDecodeContext,
 ) -> Result<ProxyRow, DbErr> {
     let mut values = BTreeMap::new();
     for (idx, col) in columns.iter().enumerate() {
@@ -158,25 +165,40 @@ pub(crate) fn turso_row_to_proxy_row(
                 "Failed to read column '{col_name}' at index {idx}: {e}"
             )))
         })?;
-        let sea_val = turso_value_to_sea(
-            turso_val,
-            col.decl_type(),
-            col_name,
-            cfg,
-            is_seaql_migrations,
-        )?;
+        let sea_val = turso_value_to_sea_with_ctx(turso_val, col.decl_type(), col_name, cfg, ctx)?;
         values.insert(col_name.to_string(), sea_val);
     }
     Ok(ProxyRow::new(values))
 }
 
 /// Convert one Turso cell into a typed `sea_query::Value`.
+#[cfg(test)]
 pub(crate) fn turso_value_to_sea(
     val: TursoValue,
     decl_type: Option<&str>,
     col_name: &str,
     cfg: &TypeMappingConfig,
     is_seaql_migrations: bool,
+) -> Result<SeaValue, DbErr> {
+    turso_value_to_sea_with_ctx(
+        val,
+        decl_type,
+        col_name,
+        cfg,
+        RowDecodeContext {
+            is_seaql_migrations,
+            is_schema_probe: false,
+        },
+    )
+}
+
+/// Convert one Turso cell into a typed `sea_query::Value` with statement-level lexical context.
+pub(crate) fn turso_value_to_sea_with_ctx(
+    val: TursoValue,
+    decl_type: Option<&str>,
+    col_name: &str,
+    cfg: &TypeMappingConfig,
+    ctx: RowDecodeContext,
 ) -> Result<SeaValue, DbErr> {
     let lower_col = col_name.to_ascii_lowercase();
 
@@ -187,8 +209,19 @@ pub(crate) fn turso_value_to_sea(
 
     // 2. Built-in rule so `sea-orm-migration`'s `seaql_migrations.applied_at: i64` works
     //    out-of-the-box even though SQLite DDL declares it as `integer`.
-    if cfg.builtin_seaql_migrations_hint && is_seaql_migrations && lower_col == "applied_at" {
+    if cfg.builtin_seaql_migrations_hint && ctx.is_seaql_migrations && lower_col == "applied_at" {
         return decode_by_kind(val, ColumnValueKind::BigInt, col_name);
+    }
+
+    // 2b. Built-in rule so `sea-orm-migration` / `sea-schema` SQLite probe queries
+    //     (`COUNT(*) > 0 AS "has_table" | "has_column" | "has_index"` against
+    //     `sqlite_master` / `sqlite_schema` / `pragma_table_info`) decode as `Value::Bool`
+    //     instead of typeless `Value::BigInt`.
+    if ctx.is_schema_probe
+        && decl_type.is_none_or(|d| d.trim().is_empty())
+        && matches!(lower_col.as_str(), "has_table" | "has_column" | "has_index")
+    {
+        return decode_by_kind(val, ColumnValueKind::Bool, col_name);
     }
 
     // 3. Declared column type from Turso `Statement::columns()`.
@@ -798,6 +831,33 @@ mod tests {
         )
         .expect("applied_at");
         assert_eq!(v, SeaValue::BigInt(Some(1_770_000_000)));
+    }
+
+    #[test]
+    fn maps_sqlite_schema_probe_booleans_to_bool() {
+        let cfg = TypeMappingConfig::default();
+        let probe_ctx = RowDecodeContext {
+            is_seaql_migrations: false,
+            is_schema_probe: true,
+        };
+        for col in ["has_table", "has_column", "has_index"] {
+            assert_eq!(
+                turso_value_to_sea_with_ctx(TursoValue::Integer(1), None, col, &cfg, probe_ctx)
+                    .expect("probe true"),
+                SeaValue::Bool(Some(true))
+            );
+            assert_eq!(
+                turso_value_to_sea_with_ctx(TursoValue::Integer(0), None, col, &cfg, probe_ctx)
+                    .expect("probe false"),
+                SeaValue::Bool(Some(false))
+            );
+        }
+        // Outside a schema probe query, typeless integer keeps BigInt mapping.
+        assert_eq!(
+            turso_value_to_sea(TursoValue::Integer(1), None, "has_table", &cfg, false)
+                .expect("non-probe"),
+            SeaValue::BigInt(Some(1))
+        );
     }
 
     #[test]

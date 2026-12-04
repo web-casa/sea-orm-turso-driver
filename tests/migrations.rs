@@ -120,3 +120,67 @@ async fn sea_orm_migration_up_status_down_refresh_reset_and_schema_helpers() {
         .await
         .expect("has_table after reset"));
 }
+
+#[tokio::test]
+async fn sea_schema_sqlite_probe_queries_decode_as_bool() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+    let db = TursoDatabase::connect(TursoConnectOptions::in_memory())
+        .await
+        .expect("connect");
+
+    Migrator::up(&db, None).await.expect("migrator up");
+
+    // Exact query shapes emitted by `sea_schema::sqlite::Sqlite::{has_table, has_column, has_index}`
+    let tbl_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) > 0 AS \"has_table\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" = ?",
+            ["notes".into()],
+        ))
+        .await
+        .expect("probe table")
+        .expect("table row");
+    assert!(tbl_row
+        .try_get::<bool>("", "has_table")
+        .expect("bool has_table"));
+
+    let missing_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) > 0 AS \"has_table\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" = ?",
+            ["no_such_table".into()],
+        ))
+        .await
+        .expect("probe missing table")
+        .expect("missing row");
+    assert!(!missing_row
+        .try_get::<bool>("", "has_table")
+        .expect("bool missing"));
+
+    let col_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) > 0 AS \"has_column\" FROM pragma_table_info(?) WHERE \"name\" = ?",
+            ["notes".into(), "title".into()],
+        ))
+        .await
+        .expect("probe column")
+        .expect("col row");
+    assert!(col_row
+        .try_get::<bool>("", "has_column")
+        .expect("bool has_column"));
+
+    let idx_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) > 0 AS \"has_index\" FROM \"sqlite_master\" WHERE \"type\" = 'index' AND \"tbl_name\" = ? AND \"name\" = ?",
+            ["notes".into(), "idx_notes_title".into()],
+        ))
+        .await
+        .expect("probe index")
+        .expect("idx row");
+    assert!(idx_row
+        .try_get::<bool>("", "has_index")
+        .expect("bool has_index"));
+}

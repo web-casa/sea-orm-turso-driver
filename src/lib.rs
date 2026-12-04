@@ -36,7 +36,7 @@ mod tx;
 pub mod vector;
 
 pub use driver::{TursoDatabase, TursoHandle, TursoProxyDriver};
-pub use error::TursoDriverError;
+pub use error::{classify_sql_err, TursoDriverError};
 pub use options::{
     ColumnValueKind, DatabaseTarget, IntegerMapping, JournalMode, ReadConsistency, SynchronousMode,
     TimestampTzMapping, TransactionBehavior, TursoConnectOptions, TypeMappingConfig,

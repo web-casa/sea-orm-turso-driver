@@ -15,7 +15,8 @@ Maintained by the **Web.Casa** community under the **MIT License**.
   - Non-transactional writes wait for active transactions to finish so unrelated writes never interleave into an open transaction.
   - Optional WAL read pool (`ReadConsistency::WalReadPool`) with a strict lexical read-only whitelist (so `INSERT/UPDATE/DELETE ... RETURNING` always routes to the writer).
 - **Turso native `F32_BLOB(N)` vector helpers** (`vector` feature, enabled by default): `VectorF32` validation (`NaN`/`Inf`/dimension guards), L2 normalization, zero-overhead binary blob binding (`into_sea_value()`), `vector32(...)` literal formatting, validated `vector_distance_cos` / `vector_distance_l2` SQL builders, and hybrid scoring.
-- **Zero-`sqlx` schema introspection** (`schema::{has_table, has_column, has_index}`): Works in `sea-orm-migration` without pulling in `sqlx-sqlite`.
+- **Zero-`sqlx` schema introspection** (`schema::{has_table, has_column, has_index}`): Works in `sea-orm-migration` without pulling in `sqlx-sqlite` (and built-in boolean decoding for `sea-schema`'s `sqlite_master` / `pragma_table_info` probe queries).
+- **Constraint error classification (`classify_sql_err`)**: Best-effort mapping of Turso `UNIQUE` / `PRIMARY KEY` / `FOREIGN KEY` errors into `sea_orm::SqlErr`, compensating for upstream `DbErr::sql_err()` returning `None` on `ProxyDatabaseTrait`.
 
 ## Quick Start
 
@@ -108,15 +109,17 @@ for row in rows {
 This crate is built on Sea-ORM `2.0`'s public `ProxyDatabaseTrait` so it works with stock `sea-orm` without patching. The following upstream boundaries apply:
 
 1. **No `QueryStream` / `TransactionStream`**: Sea-ORM's `InnerConnection::Proxy` returns `DbErr::BackendNotSupported`. Use `Paginator` (`paginate(...)`) instead.
-2. **`sea-orm-migration` `fresh()` & `SchemaManager::has_*`**: Upstream gates `Migrator::fresh()` and `SchemaManager::has_table/has_column/has_index` behind `#[cfg(feature = "sqlx-sqlite")]`. Use `Migrator::up/down/refresh/reset/status` together with `sea_orm_turso_driver::schema::{has_table, has_column, has_index}`.
-3. **Strict `ProxyRow` typing & `Option<T>`**:
-   - `sea-query` emits `"integer"` for `i32`, `i64`, `u32`, and `u64`, and `"timestamp_with_timezone_text"` for `DateTime<Utc>`, `DateTime<FixedOffset>`, `DateTime<Local>`, and `OffsetDateTime`. When mixing types that share the same SQLite DDL name, either use distinct DDL types (e.g. `BIGINT`, `DECIMAL(10, 2)`) or configure `TursoConnectOptions::integer_mapping(...)`, `timestamp_tz_mapping(...)`, or `column_type_hint(...)`.
+2. **Upstream `sea-orm 2.0.4` `proxy` + `sqlx-*` feature conflict**: In `sea-orm 2.0.4`, enabling `sea-orm/proxy` together with any `sea-orm/sqlx-{sqlite,postgres,mysql}` feature in the same Cargo workspace fails to compile inside `sea-orm`'s `src/driver/sqlx_*.rs` due to stale `.map(Box::new)` calls under `#[cfg(feature = "proxy")]`. Disable `sqlx-*` features across your workspace when using `sea-orm-turso-driver` until upstream releases a fix.
+3. **`sea-orm-migration` `fresh()` & `SchemaManager::has_*`**: Upstream gates `Migrator::fresh()` and `SchemaManager::has_table/has_column/has_index` behind `#[cfg(feature = "sqlx-sqlite")]`. Use `Migrator::up/down/refresh/reset/status` together with `sea_orm_turso_driver::schema::{has_table, has_column, has_index}`.
+4. **`DbErr::sql_err()` returns `None` on `Proxy`**: Upstream `DbErr::sql_err()` inspects only `RuntimeErr::SqlxError` and `RuntimeErr::Rusqlite`. Use `sea_orm_turso_driver::classify_sql_err(&err)` for best-effort `UniqueConstraintViolation` / `ForeignKeyConstraintViolation` classification.
+5. **Strict `ProxyRow` typing & `Option<T>`**:
+   - `sea-query` emits `"integer"` for `i32`, `i64`, `u32`, `u16`, and `u64`, and `"timestamp_with_timezone_text"` for `DateTime<Utc>`, `DateTime<FixedOffset>`, `DateTime<Local>`, and `OffsetDateTime`. When mixing types that share the same SQLite DDL name, either use distinct DDL types (e.g. `BIGINT`, `DECIMAL(10, 2)`) or configure `TursoConnectOptions::integer_mapping(...)`, `timestamp_tz_mapping(...)`, or `column_type_hint(...)`.
    - Upstream `QueryResultRow::Proxy` maps `ProxyRow::try_get` errors to `TryGetError::Null`, meaning a type mismatch on an `Option<T>` field decodes as `Ok(None)` rather than an error. Always test non-null `Option<T>` round-trips.
-   - `ProxyRow.values` is a `BTreeMap<String, Value>` (alphabetical key order). Prefer column-name access and explicit `AS` aliases in `JOIN`s.
-4. **Transaction task affinity & lifecycle checking**:
+   - `ProxyRow.values` is a `BTreeMap<String, Value>` (alphabetical key order). Prefer named `FromQueryResult` structs and explicit `AS` aliases over positional `into_tuple::<(...)>()` when column names are not already in alphabetical order.
+6. **Transaction task affinity & lifecycle checking**:
    - A `DatabaseTransaction` is bound to the Tokio task that started it (`tokio::task::try_id()`). Do not move an open `DatabaseTransaction` across `tokio::spawn`, and avoid opening two independent top-level transactions concurrently within the same task via `tokio::join!`.
    - Prefer `TursoHandle::with_transaction(...)` over raw `db.begin()` / `txn.commit()` because `ProxyDatabaseTrait::commit` returns `()`.
-5. **MSRV**: Rust `1.94+` (required by upstream `sea-orm 2.0.4`).
+7. **MSRV**: Rust `1.94+` (required by upstream `sea-orm 2.0.4`).
 
 ## Roadmap
 

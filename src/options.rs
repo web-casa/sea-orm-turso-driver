@@ -521,6 +521,12 @@ impl From<String> for TursoConnectOptions {
     }
 }
 
+impl From<&String> for TursoConnectOptions {
+    fn from(value: &String) -> Self {
+        Self::new(value.as_str())
+    }
+}
+
 impl From<&Path> for TursoConnectOptions {
     fn from(value: &Path) -> Self {
         Self::from(value.to_path_buf())
@@ -532,6 +538,12 @@ impl From<PathBuf> for TursoConnectOptions {
         let mut opts = Self::new(String::new());
         opts.explicit_path = Some(value);
         opts
+    }
+}
+
+impl From<&PathBuf> for TursoConnectOptions {
+    fn from(value: &PathBuf) -> Self {
+        Self::from(value.clone())
     }
 }
 
@@ -624,5 +636,22 @@ mod tests {
             .tx_acquire_timeout(Duration::ZERO)
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn converts_borrowed_string_and_pathbuf_refs() {
+        let url = String::from("sqlite:///tmp/ref_example.db");
+        let from_str_ref = TursoConnectOptions::from(&url);
+        assert_eq!(
+            from_str_ref.resolve_target().expect("borrowed String"),
+            DatabaseTarget::File(PathBuf::from("/tmp/ref_example.db"))
+        );
+
+        let path = PathBuf::from("/tmp/ref_path?v2.db");
+        let from_path_ref = TursoConnectOptions::from(&path);
+        assert_eq!(
+            from_path_ref.resolve_target().expect("borrowed PathBuf"),
+            DatabaseTarget::File(PathBuf::from("/tmp/ref_path?v2.db"))
+        );
     }
 }

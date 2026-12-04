@@ -231,3 +231,101 @@ async fn file_backed_wal_read_pool_serves_reads_and_persists_across_reopen() {
     assert_eq!(rows[0].name, "persisted");
     assert_eq!(rows[0].big_counter, 777);
 }
+
+#[tokio::test]
+async fn classify_sql_err_handles_live_turso_constraints() {
+    use sea_orm::{DatabaseBackend, SqlErr, Statement};
+    use sea_orm_turso_driver::classify_sql_err;
+
+    let db = TursoDatabase::connect(TursoConnectOptions::in_memory().foreign_keys(true))
+        .await
+        .expect("connect");
+
+    db.execute_unprepared(
+        "CREATE TABLE parents (
+            id INTEGER PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            score INTEGER NOT NULL CHECK (score >= 0)
+        );
+        CREATE TABLE children (
+            id INTEGER PRIMARY KEY,
+            parent_id INTEGER NOT NULL REFERENCES parents(id)
+        );",
+    )
+    .await
+    .expect("create schema");
+
+    db.execute_unprepared("INSERT INTO parents (id, email, score) VALUES (1, 'a@example.com', 10)")
+        .await
+        .expect("seed parent");
+
+    // 1. UNIQUE via execute
+    let uniq_exec = db
+        .execute_unprepared("INSERT INTO parents (id, email, score) VALUES (2, 'a@example.com', 5)")
+        .await
+        .expect_err("duplicate email must fail");
+    assert!(
+        matches!(
+            classify_sql_err(&uniq_exec),
+            Some(SqlErr::UniqueConstraintViolation(_))
+        ),
+        "expected UniqueConstraintViolation, got: {uniq_exec}"
+    );
+
+    // 2. UNIQUE via RETURNING query path
+    let uniq_returning = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO parents (id, email, score) VALUES (3, 'a@example.com', 5) RETURNING id",
+        ))
+        .await
+        .expect_err("duplicate email RETURNING must fail");
+    assert!(
+        matches!(
+            classify_sql_err(&uniq_returning),
+            Some(SqlErr::UniqueConstraintViolation(_))
+        ),
+        "expected UniqueConstraintViolation on RETURNING, got: {uniq_returning}"
+    );
+
+    // 3. PRIMARY KEY violation
+    let pk_err = db
+        .execute_unprepared("INSERT INTO parents (id, email, score) VALUES (1, 'b@example.com', 5)")
+        .await
+        .expect_err("duplicate pk must fail");
+    assert!(
+        matches!(
+            classify_sql_err(&pk_err),
+            Some(SqlErr::UniqueConstraintViolation(_))
+        ),
+        "expected UniqueConstraintViolation on PK, got: {pk_err}"
+    );
+
+    // 4. FOREIGN KEY violation
+    let fk_err = db
+        .execute_unprepared("INSERT INTO children (id, parent_id) VALUES (1, 999)")
+        .await
+        .expect_err("missing parent fk must fail");
+    assert!(
+        matches!(
+            classify_sql_err(&fk_err),
+            Some(SqlErr::ForeignKeyConstraintViolation(_))
+        ),
+        "expected ForeignKeyConstraintViolation, got: {fk_err}"
+    );
+
+    // 5. NOT NULL and CHECK must return None (not misclassified as unique/fk)
+    let not_null_err = db
+        .execute_unprepared("INSERT INTO parents (id, email, score) VALUES (4, NULL, 5)")
+        .await
+        .expect_err("null email must fail");
+    assert!(classify_sql_err(&not_null_err).is_none());
+
+    let check_err = db
+        .execute_unprepared(
+            "INSERT INTO parents (id, email, score) VALUES (5, 'c@example.com', -1)",
+        )
+        .await
+        .expect_err("negative score must fail");
+    assert!(classify_sql_err(&check_err).is_none());
+}

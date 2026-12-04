@@ -12,12 +12,13 @@ use sea_orm::{
 use tokio::sync::Mutex as AsyncMutex;
 use turso::Value as TursoValue;
 
-use crate::convert::{sea_value_to_turso, turso_row_to_proxy_row};
+use crate::convert::{sea_value_to_turso, turso_row_to_proxy_row, RowDecodeContext};
 use crate::error::TursoDriverError;
 use crate::options::{DatabaseTarget, ReadConsistency, TursoConnectOptions, TypeMappingConfig};
 use crate::sql::{
     contains_manual_tx_control, has_multiple_statements, is_insert_statement,
-    is_strictly_read_only_sql, is_upsert_statement, mentions_seaql_migrations,
+    is_sqlite_schema_probe_query, is_strictly_read_only_sql, is_upsert_statement,
+    mentions_seaql_migrations,
 };
 use crate::tx::TxCoordinator;
 
@@ -243,7 +244,10 @@ impl TursoProxyDriver {
                     .to_string(),
             ));
         }
-        let is_mig = mentions_seaql_migrations(sql);
+        let decode_ctx = RowDecodeContext {
+            is_seaql_migrations: mentions_seaql_migrations(sql),
+            is_schema_probe: is_sqlite_schema_probe_query(sql),
+        };
         let mut stmt = conn.prepare(sql).await.map_err(|e| {
             DbErr::Query(RuntimeErr::Internal(format!(
                 "Turso prepare failed for query: {e}"
@@ -265,7 +269,7 @@ impl TursoProxyDriver {
                 &columns,
                 &row,
                 &self.type_mapping,
-                is_mig,
+                decode_ctx,
             )?);
         }
         Ok(out)

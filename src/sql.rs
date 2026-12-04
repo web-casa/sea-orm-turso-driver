@@ -402,6 +402,19 @@ pub(crate) fn mentions_seaql_migrations(sql: &str) -> bool {
     })
 }
 
+/// Returns `true` when the SQL lexically references SQLite schema catalog objects queried by
+/// `sea-schema` / `sea-orm-migration` (`sqlite_master`, `sqlite_schema`, `pragma_table_info`).
+pub(crate) fn is_sqlite_schema_probe_query(sql: &str) -> bool {
+    lex_sql(sql).into_iter().any(|item| match item {
+        LexItem::Word(ident) | LexItem::QuotedIdent(ident) => {
+            ident.eq_ignore_ascii_case("sqlite_master")
+                || ident.eq_ignore_ascii_case("sqlite_schema")
+                || ident.eq_ignore_ascii_case("pragma_table_info")
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +530,22 @@ mod tests {
         ));
         assert!(!mentions_seaql_migrations(
             "SELECT 'seaql_migrations' AS tag, applied_at FROM audit_logs"
+        ));
+    }
+
+    #[test]
+    fn sqlite_schema_probe_detection_uses_exact_lexical_identifiers() {
+        assert!(is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS \"has_table\" FROM \"sqlite_master\" WHERE \"type\" = 'table'"
+        ));
+        assert!(is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS \"has_column\" FROM pragma_table_info(?) WHERE \"name\" = ?"
+        ));
+        assert!(is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS \"has_index\" FROM sqlite_schema WHERE type = 'index'"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT has_table FROM user_metadata WHERE note = 'sqlite_master'"
         ));
     }
 }

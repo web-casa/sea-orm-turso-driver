@@ -6,7 +6,6 @@ rust-version = "1.94"
 license = "MIT"
 description = "Embedded pure-Rust Turso (Limbo) driver for Sea-ORM 2.0 via ProxyDatabaseTrait, with optional F32_BLOB vector search and schema helpers"
 repository = "https://github.com/web-casa/sea-orm-turso-driver"
-homepage = "https://github.com/web-casa/sea-orm-turso-driver"
 readme = "README.md"
 keywords = ["sea-orm", "turso", "limbo", "sqlite", "vector"]
 categories = ["database", "asynchronous"]
