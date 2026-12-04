@@ -1,0 +1,55 @@
+[package]
+name = "sea-orm-turso-driver"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT"
+description = "Embedded pure-Rust Turso (Limbo) driver for Sea-ORM 2.0 via ProxyDatabaseTrait, with optional F32_BLOB vector search and schema helpers"
+repository = "https://github.com/web-casa/sea-orm-turso-driver"
+homepage = "https://github.com/web-casa/sea-orm-turso-driver"
+readme = "README.md"
+keywords = ["sea-orm", "turso", "limbo", "sqlite", "vector"]
+categories = ["database", "asynchronous"]
+
+[dependencies]
+async-trait = "0.1"
+sea-orm = { version = "2.0.4", default-features = false, features = ["proxy"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+turso = { version = "0.9.0-pre.8", default-features = false }
+
+chrono = { version = "0.4", optional = true }
+rust_decimal = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+time = { version = "0.3", optional = true, features = ["parsing", "formatting"] }
+uuid = { version = "1", optional = true }
+
+[dev-dependencies]
+futures-util = "0.3"
+sea-orm = { version = "2.0.4", default-features = false, features = ["proxy", "macros", "sqlite-use-returning-for-3_35"] }
+sea-orm-migration = { version = "2.0.4", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[features]
+default = ["vector", "with-chrono", "with-json", "with-uuid"]
+vector = []
+with-chrono = ["sea-orm/with-chrono", "dep:chrono"]
+with-time = ["sea-orm/with-time", "dep:time"]
+with-json = ["sea-orm/with-json", "dep:serde_json"]
+with-uuid = ["sea-orm/with-uuid", "dep:uuid"]
+with-rust_decimal = ["sea-orm/with-rust_decimal", "dep:rust_decimal"]
+# Optional Turso engine extensions (excluded from default: `simd` compiles C99 simsimd)
+fts = ["turso/fts"]
+simd = ["turso/simd"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
+[[example]]
+name = "vector_search"
+required-features = ["vector"]
