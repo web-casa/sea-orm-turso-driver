@@ -308,6 +308,13 @@ impl TxCoordinator {
     pub(crate) async fn begin(&self) {
         let key = TaskKey::current();
         let deadline = Instant::now().checked_add(self.tx_acquire_timeout);
+        let mut guard = PendingBeginGuard {
+            coordinator: self,
+            key,
+            claimed_top_gen: None,
+            nested_in_progress: false,
+            completed: false,
+        };
 
         loop {
             if let Err(err) = self.flush_pending_top_rollback_if_needed().await {
@@ -315,6 +322,7 @@ impl TxCoordinator {
                 let mut slot = self.lock_slot();
                 slot.push_failed_begin(key, msg.clone());
                 slot.set_last_tx_error(key, msg);
+                guard.completed = true;
                 return;
             }
 
@@ -354,6 +362,7 @@ impl TxCoordinator {
                     continue;
                 }
                 Action::StartTopLevel(gen_id) => {
+                    guard.claimed_top_gen = Some(gen_id);
                     let conn = self.writer_conn.lock().await;
                     if let Err(err) = conn.execute(self.begin_sql, ()).await {
                         let msg = format!("BEGIN failed: {err}");
@@ -369,15 +378,18 @@ impl TxCoordinator {
                         }
                         self.notify.notify_waiters();
                     }
+                    guard.completed = true;
                     return;
                 }
                 Action::StartNested => {
+                    guard.nested_in_progress = true;
                     let conn = self.writer_conn.lock().await;
                     if let Err(err) = self.flush_pending_savepoints_on_conn(&conn, key).await {
                         let msg = err.to_string();
                         let mut slot = self.lock_slot();
                         slot.push_failed_begin(key, msg.clone());
                         slot.set_last_tx_error(key, msg);
+                        guard.completed = true;
                         return;
                     }
                     let next_depth = {
@@ -397,6 +409,7 @@ impl TxCoordinator {
                             slot.depth = next_depth;
                         }
                     }
+                    guard.completed = true;
                     return;
                 }
                 Action::Wait => {
@@ -414,6 +427,7 @@ impl TxCoordinator {
                             let mut slot = self.lock_slot();
                             slot.push_failed_begin(key, msg.clone());
                             slot.set_last_tx_error(key, msg);
+                            guard.completed = true;
                             return;
                         }
                         let _ = tokio::time::timeout(dl - now, notified).await;
@@ -573,15 +587,17 @@ impl TxCoordinator {
             if slot.owner.is_none() || slot.depth == 0 {
                 return;
             }
-            // Allow rollback if called by the owning task, OR if dropped from another thread/task
-            // when no matching foreign failed-begin handle could collide with this drop.
+            // Only allow rollback from the owning task, OR from a non-Tokio OS thread when
+            // no OS-thread failed-begin handle could collide with this drop. Never let another
+            // Tokio task (e.g. one whose `db.begin()` future was cancelled while waiting) roll
+            // back the current owner's active transaction.
             if slot.owner != Some(key) {
                 let foreign_thread_drop_is_unambiguous = matches!(key, TaskKey::Thread(_))
                     && !slot
                         .failed_begins
                         .keys()
                         .any(|k| matches!(k, TaskKey::Thread(_)));
-                if !slot.failed_begins.is_empty() && !foreign_thread_drop_is_unambiguous {
+                if !foreign_thread_drop_is_unambiguous {
                     return;
                 }
             }
@@ -691,6 +707,49 @@ impl TxCoordinator {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Cancellation-safe RAII guard for an in-flight `TxCoordinator::begin()` future.
+struct PendingBeginGuard<'a> {
+    coordinator: &'a TxCoordinator,
+    key: TaskKey,
+    claimed_top_gen: Option<u64>,
+    nested_in_progress: bool,
+    completed: bool,
+}
+
+impl Drop for PendingBeginGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let should_notify = {
+            let mut slot = self.coordinator.lock_slot();
+            if let Some(gen_id) = self.claimed_top_gen {
+                if slot.owner == Some(self.key) && slot.tx_gen == gen_id {
+                    // Arm pending top-level rollback so any partially executed BEGIN is cleanly
+                    // rolled back (or cleared via is_autocommit() if BEGIN never ran).
+                    slot.pending_top_rollback = Some(gen_id);
+                    true
+                } else {
+                    false
+                }
+            } else if self.nested_in_progress {
+                // Prevent the immediately following inner DatabaseTransaction::drop from
+                // mistakenly rolling back the outer transaction.
+                slot.push_failed_begin(
+                    self.key,
+                    "Nested SAVEPOINT begin() future was cancelled".to_string(),
+                );
+                false
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.coordinator.notify.notify_waiters();
         }
     }
 }

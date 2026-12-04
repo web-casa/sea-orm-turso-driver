@@ -351,3 +351,122 @@ async fn duration_max_acquire_timeout_does_not_panic() {
         .expect("tx with Duration::MAX");
     assert_eq!(list_keys(&db).await, vec!["max_dur"]);
 }
+
+#[tokio::test]
+async fn cancelling_waiting_begin_does_not_roll_back_holders_transaction() {
+    let (db, _handle) =
+        setup_kv_db(TursoConnectOptions::in_memory().tx_acquire_timeout(Duration::from_secs(5)))
+            .await;
+
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (commit_tx, commit_rx) = oneshot::channel::<()>();
+
+    // Task A starts a transaction and inserts a row, holding the slot open.
+    let db_holder = db.clone();
+    let holder = tokio::spawn(async move {
+        let txn_a = db_holder.begin().await.expect("holder begin");
+        txn_a
+            .execute_unprepared("INSERT INTO kv (k, v) VALUES ('holder_safe', 'yes')")
+            .await
+            .expect("holder insert");
+        let _ = started_tx.send(());
+        let _ = commit_rx.await;
+        txn_a.commit().await.expect("holder commit");
+    });
+
+    started_rx.await.expect("holder started");
+
+    // Task B calls db.begin() while A holds the tx, and cancels the waiting future BEFORE
+    // tx_acquire_timeout expires. Dropping Task B's uncommitted DatabaseTransaction MUST NOT
+    // roll back Task A's active transaction!
+    let db_waiter = db.clone();
+    let waiter = tokio::spawn(async move {
+        let res = tokio::time::timeout(Duration::from_millis(30), db_waiter.begin()).await;
+        assert!(res.is_err(), "waiting begin should be cancelled by timeout");
+    });
+    waiter.await.expect("waiter join");
+
+    let _ = commit_tx.send(());
+    holder.await.expect("holder join");
+
+    assert_eq!(list_keys(&db).await, vec!["holder_safe"]);
+}
+
+#[tokio::test]
+async fn raw_manual_tx_control_sql_is_rejected_and_upsert_does_not_return_stale_rowid() {
+    let (db, _handle) = setup_kv_db(TursoConnectOptions::in_memory()).await;
+
+    for raw_tx_sql in [
+        "BEGIN",
+        "BEGIN IMMEDIATE",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT s1",
+        "RELEASE SAVEPOINT s1",
+    ] {
+        let err = db
+            .execute_unprepared(raw_tx_sql)
+            .await
+            .expect_err("manual tx-control SQL must be rejected");
+        assert!(
+            err.to_string().contains("Manual transaction-control SQL"),
+            "unexpected error for {raw_tx_sql}: {err}"
+        );
+    }
+
+    // Verify upsert (ON CONFLICT DO UPDATE) does not report a stale previous insert's rowid.
+    db.execute_unprepared(
+        "CREATE TABLE items_upsert (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, val TEXT NOT NULL)",
+    )
+    .await
+    .expect("create items_upsert");
+
+    let ins1 = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO items_upsert (code, val) VALUES ('k1', 'v1')".to_string(),
+        ))
+        .await
+        .expect("insert 1");
+    assert_eq!(ins1.last_insert_id(), 1);
+
+    let ins2 = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO items_upsert (code, val) VALUES ('k2', 'v2')".to_string(),
+        ))
+        .await
+        .expect("insert 2");
+    assert_eq!(ins2.last_insert_id(), 2);
+
+    // Upsert hits conflict on 'k1' and runs DO UPDATE; must NOT report stale last_insert_id 2!
+    let upsert_update = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO items_upsert (code, val) VALUES ('k1', 'v1_updated') ON CONFLICT(code) DO UPDATE SET val = excluded.val".to_string(),
+        ))
+        .await
+        .expect("upsert update");
+    assert_eq!(upsert_update.rows_affected(), 1);
+    assert_eq!(upsert_update.last_insert_id(), 0);
+
+    // Upsert without conflict actually inserts a new row and reports its newly assigned rowid.
+    let upsert_insert = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO items_upsert (code, val) VALUES ('k3', 'v3') ON CONFLICT(code) DO UPDATE SET val = excluded.val".to_string(),
+        ))
+        .await
+        .expect("upsert insert");
+    assert_eq!(upsert_insert.rows_affected(), 1);
+    let k3_row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT id FROM items_upsert WHERE code = 'k3'".to_string(),
+        ))
+        .await
+        .expect("select k3")
+        .expect("k3 exists");
+    let actual_k3_id: i32 = k3_row.try_get("", "id").expect("k3 id");
+    assert_eq!(upsert_insert.last_insert_id(), actual_k3_id as u64);
+}

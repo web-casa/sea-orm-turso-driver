@@ -16,8 +16,8 @@ use crate::convert::{sea_value_to_turso, turso_row_to_proxy_row};
 use crate::error::TursoDriverError;
 use crate::options::{DatabaseTarget, ReadConsistency, TursoConnectOptions, TypeMappingConfig};
 use crate::sql::{
-    has_multiple_statements, is_insert_statement, is_strictly_read_only_sql,
-    mentions_seaql_migrations,
+    contains_manual_tx_control, has_multiple_statements, is_insert_statement,
+    is_strictly_read_only_sql, is_upsert_statement, mentions_seaql_migrations,
 };
 use crate::tx::TxCoordinator;
 
@@ -286,8 +286,9 @@ impl TursoProxyDriver {
             .map_err(|e| DbErr::Exec(RuntimeErr::Internal(format!("Turso execute failed: {e}"))))?;
         let after_rowid = conn.last_insert_rowid();
 
-        let last_insert_id = if after_rowid >= 0
-            && (after_rowid != before_rowid || (rows_affected > 0 && is_insert_statement(sql)))
+        let last_insert_id = if after_rowid > 0
+            && (after_rowid != before_rowid
+                || (rows_affected > 0 && is_insert_statement(sql) && !is_upsert_statement(sql)))
         {
             after_rowid as u64
         } else {
@@ -316,6 +317,12 @@ impl TursoProxyDriver {
 #[async_trait]
 impl ProxyDatabaseTrait for SharedDriver {
     async fn query(&self, statement: Statement) -> Result<Vec<ProxyRow>, DbErr> {
+        if contains_manual_tx_control(&statement.sql) {
+            return Err(DbErr::Custom(
+                "Manual transaction-control SQL (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE) is not permitted via raw query; use TursoHandle::with_transaction(...) or Sea-ORM's TransactionTrait instead".to_string(),
+            ));
+        }
+
         let driver = &self.0;
         let params = TursoProxyDriver::convert_params(&statement)?;
 
@@ -351,6 +358,12 @@ impl ProxyDatabaseTrait for SharedDriver {
     }
 
     async fn execute(&self, statement: Statement) -> Result<ProxyExecResult, DbErr> {
+        if contains_manual_tx_control(&statement.sql) {
+            return Err(DbErr::Custom(
+                "Manual transaction-control SQL (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE) is not permitted via raw execute; use TursoHandle::with_transaction(...) or Sea-ORM's TransactionTrait instead".to_string(),
+            ));
+        }
+
         let driver = &self.0;
         let params = TursoProxyDriver::convert_params(&statement)?;
         let lease = driver

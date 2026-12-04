@@ -23,6 +23,7 @@ Maintained by the **Web.Casa** community under the **MIT License**.
 [dependencies]
 sea-orm = { version = "2.0", default-features = false, features = ["proxy", "macros"] }
 sea-orm-turso-driver = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust,no_run

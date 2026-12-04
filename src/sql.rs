@@ -280,6 +280,106 @@ pub(crate) fn is_insert_statement(sql: &str) -> bool {
     false
 }
 
+/// Returns `true` when any top-level statement in `sql` is a manual transaction-control statement
+/// (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), while ignoring `BEGIN ... END`
+/// inside `CREATE [TEMP|TEMPORARY] TRIGGER` bodies, string literals, and comments.
+pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
+    let items = lex_sql(sql);
+    let mut stmt_words: Vec<&str> = Vec::new();
+    let mut at_stmt_start = true;
+    let mut in_trigger_body = false;
+    let mut case_depth: usize = 0;
+
+    for item in items {
+        match item {
+            LexItem::Word(w) => {
+                if in_trigger_body {
+                    if w.eq_ignore_ascii_case("CASE") {
+                        case_depth += 1;
+                    } else if w.eq_ignore_ascii_case("END") {
+                        if case_depth > 0 {
+                            case_depth -= 1;
+                        } else {
+                            in_trigger_body = false;
+                        }
+                    }
+                    continue;
+                }
+                if at_stmt_start {
+                    at_stmt_start = false;
+                    if w.eq_ignore_ascii_case("BEGIN")
+                        || w.eq_ignore_ascii_case("COMMIT")
+                        || w.eq_ignore_ascii_case("END")
+                        || w.eq_ignore_ascii_case("ROLLBACK")
+                        || w.eq_ignore_ascii_case("SAVEPOINT")
+                        || w.eq_ignore_ascii_case("RELEASE")
+                    {
+                        return true;
+                    }
+                }
+                if stmt_words.len() < 4 {
+                    stmt_words.push(w);
+                }
+                let is_create_trigger = stmt_words
+                    .first()
+                    .is_some_and(|w0| w0.eq_ignore_ascii_case("CREATE"))
+                    && (stmt_words
+                        .get(1)
+                        .is_some_and(|w1| w1.eq_ignore_ascii_case("TRIGGER"))
+                        || (stmt_words.get(1).is_some_and(|w1| {
+                            w1.eq_ignore_ascii_case("TEMP") || w1.eq_ignore_ascii_case("TEMPORARY")
+                        }) && stmt_words
+                            .get(2)
+                            .is_some_and(|w2| w2.eq_ignore_ascii_case("TRIGGER"))));
+                if is_create_trigger && w.eq_ignore_ascii_case("BEGIN") {
+                    in_trigger_body = true;
+                    case_depth = 0;
+                }
+            }
+            LexItem::Semicolon => {
+                if !in_trigger_body {
+                    at_stmt_start = true;
+                    stmt_words.clear();
+                }
+            }
+            LexItem::LParen | LexItem::RParen | LexItem::Other => {
+                if !in_trigger_body {
+                    at_stmt_start = false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when an `INSERT` statement includes an `ON CONFLICT ... DO UPDATE` upsert clause.
+pub(crate) fn is_upsert_statement(sql: &str) -> bool {
+    if !is_insert_statement(sql) {
+        return false;
+    }
+    let items = lex_sql(sql);
+    let words: Vec<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            LexItem::Word(w) => Some(*w),
+            _ => None,
+        })
+        .collect();
+
+    let mut saw_on_conflict = false;
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case("ON") && pair[1].eq_ignore_ascii_case("CONFLICT") {
+            saw_on_conflict = true;
+        } else if saw_on_conflict
+            && pair[0].eq_ignore_ascii_case("DO")
+            && pair[1].eq_ignore_ascii_case("UPDATE")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when the SQL references `seaql_migrations` (unquoted or quoted).
 pub(crate) fn mentions_seaql_migrations(sql: &str) -> bool {
     sql.to_ascii_lowercase().contains("seaql_migrations")
@@ -350,6 +450,34 @@ mod tests {
         ));
         assert!(!is_insert_statement(
             "WITH c AS (SELECT replace(x, 'a', 'b') FROM t) UPDATE t SET x = 'z'"
+        ));
+    }
+
+    #[test]
+    fn manual_tx_control_and_upsert_detection() {
+        assert!(contains_manual_tx_control("BEGIN"));
+        assert!(contains_manual_tx_control("BEGIN IMMEDIATE TRANSACTION"));
+        assert!(contains_manual_tx_control("COMMIT;"));
+        assert!(contains_manual_tx_control("END TRANSACTION"));
+        assert!(contains_manual_tx_control("ROLLBACK TO sp1"));
+        assert!(contains_manual_tx_control("SAVEPOINT sp1"));
+        assert!(contains_manual_tx_control("RELEASE SAVEPOINT sp1"));
+        assert!(contains_manual_tx_control("SELECT 1; BEGIN"));
+
+        assert!(!contains_manual_tx_control("SELECT 'BEGIN COMMIT'"));
+        assert!(!contains_manual_tx_control(
+            "CREATE TRIGGER trg AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.id); END;"
+        ));
+        assert!(!contains_manual_tx_control("INSERT INTO t VALUES (1)"));
+
+        assert!(is_upsert_statement(
+            "INSERT INTO kv (k, v) VALUES ('a', '1') ON CONFLICT (k) DO UPDATE SET v = excluded.v"
+        ));
+        assert!(!is_upsert_statement(
+            "INSERT INTO kv (k, v) VALUES ('a', '1') ON CONFLICT (k) DO NOTHING"
+        ));
+        assert!(!is_upsert_statement(
+            "INSERT INTO kv (k, v) VALUES ('a', '1')"
         ));
     }
 }
