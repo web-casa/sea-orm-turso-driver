@@ -9,9 +9,11 @@
 enum LexItem<'a> {
     Word(&'a str),
     QuotedIdent(&'a str),
+    Number(&'a str),
     LParen,
     RParen,
     Semicolon,
+    Symbol(u8),
     Other,
 }
 
@@ -109,7 +111,17 @@ fn lex_sql(sql: &str) -> Vec<LexItem<'_>> {
             items.push(LexItem::Word(&sql[start..i]));
             continue;
         }
-        items.push(LexItem::Other);
+        // ASCII integer literal
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            items.push(LexItem::Number(&sql[start..i]));
+            continue;
+        }
+        items.push(LexItem::Symbol(b));
         i += 1;
     }
 
@@ -172,7 +184,12 @@ pub(crate) fn has_multiple_statements(sql: &str) -> bool {
                     stmt_words.clear();
                 }
             }
-            LexItem::QuotedIdent(_) | LexItem::LParen | LexItem::RParen | LexItem::Other => {
+            LexItem::QuotedIdent(_)
+            | LexItem::Number(_)
+            | LexItem::LParen
+            | LexItem::RParen
+            | LexItem::Symbol(_)
+            | LexItem::Other => {
                 current_has_token = true;
             }
         }
@@ -352,7 +369,12 @@ pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
                     stmt_words.clear();
                 }
             }
-            LexItem::QuotedIdent(_) | LexItem::LParen | LexItem::RParen | LexItem::Other => {
+            LexItem::QuotedIdent(_)
+            | LexItem::Number(_)
+            | LexItem::LParen
+            | LexItem::RParen
+            | LexItem::Symbol(_)
+            | LexItem::Other => {
                 if !in_trigger_body {
                     at_stmt_start = false;
                 }
@@ -402,17 +424,197 @@ pub(crate) fn mentions_seaql_migrations(sql: &str) -> bool {
     })
 }
 
-/// Returns `true` when the SQL lexically references SQLite schema catalog objects queried by
-/// `sea-schema` / `sea-orm-migration` (`sqlite_master`, `sqlite_schema`, `pragma_table_info`).
+/// Returns `true` when `sql` matches the single-statement `sea-schema` SQLite probe shape:
+///
+/// - `SELECT COUNT(*) > 0 AS "has_table" FROM (SELECT ... FROM sqlite_master ...) ...`
+/// - `SELECT COUNT(*) > 0 AS "has_table" FROM sqlite_master ...`
+/// - `SELECT COUNT(*) > 0 AS "has_column" FROM pragma_table_info(?) ...`
+/// - `SELECT COUNT(*) > 0 AS "has_index" FROM sqlite_master ...`
+///
+/// Rejects multi-statement SQL, CTEs (`WITH ...`), write statements (`INSERT`/`UPDATE`/`DELETE`),
+/// `JOIN`s, `EXISTS(...)` subqueries on non-catalog tables, and arbitrary projections such as
+/// `SELECT 2 AS has_table FROM sqlite_master`.
 pub(crate) fn is_sqlite_schema_probe_query(sql: &str) -> bool {
-    lex_sql(sql).into_iter().any(|item| match item {
-        LexItem::Word(ident) | LexItem::QuotedIdent(ident) => {
-            ident.eq_ignore_ascii_case("sqlite_master")
-                || ident.eq_ignore_ascii_case("sqlite_schema")
-                || ident.eq_ignore_ascii_case("pragma_table_info")
+    if has_multiple_statements(sql) {
+        return false;
+    }
+    let items = lex_sql(sql);
+
+    // Reject any comma (eliminates all implicit comma joins at any depth) and any
+    // JOIN / compound / EXISTS / CTE / grouping keyword anywhere in the query.
+    if items.iter().any(|it| {
+        matches!(it, LexItem::Symbol(b','))
+            || matches!(
+                it,
+                LexItem::Word(w)
+                    if w.eq_ignore_ascii_case("JOIN")
+                        || w.eq_ignore_ascii_case("UNION")
+                        || w.eq_ignore_ascii_case("INTERSECT")
+                        || w.eq_ignore_ascii_case("EXCEPT")
+                        || w.eq_ignore_ascii_case("EXISTS")
+                        || w.eq_ignore_ascii_case("WITH")
+                        || w.eq_ignore_ascii_case("GROUP")
+                        || w.eq_ignore_ascii_case("HAVING")
+            )
+    }) {
+        return false;
+    }
+
+    let select_count = items
+        .iter()
+        .filter(|it| matches!(it, LexItem::Word(w) if w.eq_ignore_ascii_case("SELECT")))
+        .count();
+    let from_count = items
+        .iter()
+        .filter(|it| matches!(it, LexItem::Word(w) if w.eq_ignore_ascii_case("FROM")))
+        .count();
+
+    let is_word = |it: Option<&LexItem<'_>>, kw: &str| matches!(it, Some(LexItem::Word(w)) if w.eq_ignore_ascii_case(kw));
+    let is_ident = |it: Option<&LexItem<'_>>, name: &str| {
+        matches!(
+            it,
+            Some(LexItem::Word(w) | LexItem::QuotedIdent(w)) if w.eq_ignore_ascii_case(name)
+        )
+    };
+    let is_probe_alias = |it: Option<&LexItem<'_>>| {
+        matches!(
+            it,
+            Some(LexItem::Word(w) | LexItem::QuotedIdent(w))
+                if w.eq_ignore_ascii_case("has_table")
+                    || w.eq_ignore_ascii_case("has_column")
+                    || w.eq_ignore_ascii_case("has_index")
+        )
+    };
+    let is_catalog_table = |it: Option<&LexItem<'_>>| {
+        is_ident(it, "sqlite_master")
+            || is_ident(it, "sqlite_schema")
+            || is_ident(it, "pragma_table_info")
+    };
+
+    // Match exact prefix: SELECT COUNT ( * ) > 0 [AS] <has_table|has_column|has_index> FROM ...
+    if !is_word(items.first(), "SELECT")
+        || !is_word(items.get(1), "COUNT")
+        || !matches!(items.get(2), Some(LexItem::LParen))
+        || !matches!(items.get(3), Some(LexItem::Symbol(b'*')))
+        || !matches!(items.get(4), Some(LexItem::RParen))
+        || !matches!(items.get(5), Some(LexItem::Symbol(b'>')))
+        || !matches!(items.get(6), Some(LexItem::Number("0")))
+    {
+        return false;
+    }
+
+    let mut pos = 7usize;
+    if is_word(items.get(pos), "AS") {
+        pos += 1;
+    }
+    if !is_probe_alias(items.get(pos)) {
+        return false;
+    }
+    pos += 1;
+
+    if !is_word(items.get(pos), "FROM") {
+        return false;
+    }
+    pos += 1;
+
+    // Case 1: Direct FROM sqlite_master | sqlite_schema | pragma_table_info(...)
+    // Must contain exactly 1 SELECT and 1 FROM (no nested subqueries anywhere in WHERE).
+    if is_catalog_table(items.get(pos)) {
+        if select_count != 1 || from_count != 1 {
+            return false;
         }
-        _ => false,
-    })
+        let mut after_source = pos + 1;
+        if is_ident(items.get(pos), "pragma_table_info") {
+            if !matches!(items.get(after_source), Some(LexItem::LParen)) {
+                return false;
+            }
+            let mut depth = 1usize;
+            after_source += 1;
+            while after_source < items.len() && depth > 0 {
+                match items[after_source] {
+                    LexItem::LParen => depth += 1,
+                    LexItem::RParen => depth -= 1,
+                    _ => {}
+                }
+                after_source += 1;
+            }
+            if depth != 0 {
+                return false;
+            }
+        }
+        // Optional `[AS] <alias>` before WHERE / trailing semicolon
+        if is_word(items.get(after_source), "AS") {
+            after_source += 1;
+            if matches!(
+                items.get(after_source),
+                Some(LexItem::Word(_) | LexItem::QuotedIdent(_))
+            ) {
+                after_source += 1;
+            } else {
+                return false;
+            }
+        } else if let Some(LexItem::Word(w) | LexItem::QuotedIdent(w)) = items.get(after_source) {
+            if !w.eq_ignore_ascii_case("WHERE") {
+                after_source += 1;
+            }
+        }
+        return matches!(items.get(after_source), None | Some(LexItem::Semicolon))
+            || is_word(items.get(after_source), "WHERE");
+    }
+
+    // Case 2: sea-schema `has_table` subquery:
+    // FROM ( SELECT ... FROM sqlite_master | sqlite_schema ... ) [AS <alias>] [WHERE ...] [;]
+    // Must contain exactly 2 SELECTs and 2 FROMs (no nested subqueries anywhere inside WHERE).
+    if matches!(items.get(pos), Some(LexItem::LParen)) && is_word(items.get(pos + 1), "SELECT") {
+        if select_count != 2 || from_count != 2 {
+            return false;
+        }
+        let mut depth = 1usize;
+        let mut idx = pos + 2;
+        let mut saw_catalog_from = false;
+        while idx < items.len() && depth > 0 {
+            match items[idx] {
+                LexItem::LParen => depth += 1,
+                LexItem::RParen => depth -= 1,
+                LexItem::Word(w)
+                    if depth == 1
+                        && !saw_catalog_from
+                        && w.eq_ignore_ascii_case("FROM")
+                        && (is_ident(items.get(idx + 1), "sqlite_master")
+                            || is_ident(items.get(idx + 1), "sqlite_schema")) =>
+                {
+                    saw_catalog_from = true;
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        if depth != 0 || !saw_catalog_from {
+            return false;
+        }
+        // Validate the remainder after the closing `)` of the subquery: only optional
+        // `[AS] <alias>` followed by end-of-query, `;`, or `WHERE`.
+        let mut after_subq = idx;
+        if is_word(items.get(after_subq), "AS") {
+            after_subq += 1;
+            if matches!(
+                items.get(after_subq),
+                Some(LexItem::Word(_) | LexItem::QuotedIdent(_))
+            ) {
+                after_subq += 1;
+            } else {
+                return false;
+            }
+        } else if let Some(LexItem::Word(w) | LexItem::QuotedIdent(w)) = items.get(after_subq) {
+            if !w.eq_ignore_ascii_case("WHERE") {
+                after_subq += 1;
+            }
+        }
+        return matches!(items.get(after_subq), None | Some(LexItem::Semicolon))
+            || is_word(items.get(after_subq), "WHERE");
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -535,6 +737,10 @@ mod tests {
 
     #[test]
     fn sqlite_schema_probe_detection_uses_exact_lexical_identifiers() {
+        // Exact sea-schema 0.18 SQLite probe shapes (subquery has_table, pragma has_column, direct has_index)
+        assert!(is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS \"has_table\" FROM (SELECT \"name\" AS \"table_name\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" <> 'sqlite_sequence' AND \"table_name\" = ?) AS \"subquery\""
+        ));
         assert!(is_sqlite_schema_probe_query(
             "SELECT COUNT(*) > 0 AS \"has_table\" FROM \"sqlite_master\" WHERE \"type\" = 'table'"
         ));
@@ -544,8 +750,60 @@ mod tests {
         assert!(is_sqlite_schema_probe_query(
             "SELECT COUNT(*) > 0 AS \"has_index\" FROM sqlite_schema WHERE type = 'index'"
         ));
+
+        // Negative cases: non-probe projections, CTEs, JOINs, EXISTS, write statements, literals
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT 2 AS has_table FROM sqlite_master LIMIT 1"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT f.has_table, EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?) AS x FROM flags f"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "WITH cte AS (SELECT * FROM sqlite_master) SELECT COUNT(*) > 0 AS has_table FROM cte"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master JOIN other ON other.name = sqlite_master.name"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "INSERT INTO logs SELECT COUNT(*) > 0 AS has_table FROM sqlite_master"
+        ));
         assert!(!is_sqlite_schema_probe_query(
             "SELECT has_table FROM user_metadata WHERE note = 'sqlite_master'"
+        ));
+        // Compound set queries and implicit comma joins must be rejected.
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master UNION ALL SELECT 1"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM (SELECT name FROM sqlite_master) AS s UNION SELECT 1"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master, other_table"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM (SELECT name FROM sqlite_master) AS s, other_table"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM (SELECT (SELECT 1 WHERE 1) AS x FROM sqlite_master, other_table) AS s"
+        ));
+        // Isolated direct & wrapped rejections without commas: EXISTS, nested SELECT/FROM, GROUP BY, HAVING.
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM (SELECT name FROM sqlite_master WHERE EXISTS (SELECT 1 FROM other_table)) AS s"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master WHERE EXISTS (SELECT 1 FROM other_table)"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM (SELECT name FROM sqlite_master WHERE name IN (SELECT name FROM other_table)) AS s"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master WHERE name IN (SELECT name FROM other_table)"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master GROUP BY type"
+        ));
+        assert!(!is_sqlite_schema_probe_query(
+            "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master HAVING COUNT(*) > 1"
         ));
     }
 }

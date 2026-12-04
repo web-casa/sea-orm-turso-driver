@@ -53,8 +53,13 @@ impl TursoDatabase {
                 })?,
             DatabaseTarget::File(path) => {
                 opts.ensure_parent_dir(path)?;
-                let path_str = path.to_string_lossy().into_owned();
-                turso::Builder::new_local(&path_str)
+                let path_str = path
+                    .to_str()
+                    .ok_or_else(|| TursoDriverError::InvalidConfig {
+                        field: "url",
+                        reason: "Database path must be valid UTF-8".to_string(),
+                    })?;
+                turso::Builder::new_local(path_str)
                     .build()
                     .await
                     .map_err(|e| TursoDriverError::Turso {

@@ -66,15 +66,22 @@ impl From<TursoDriverError> for DbErr {
 ///
 /// Upstream `sea_orm::DbErr::sql_err()` inspects only `RuntimeErr::SqlxError` and
 /// `RuntimeErr::Rusqlite`, returning `None` for `ProxyDatabaseTrait` (`RuntimeErr::Internal`).
-/// Because `turso::Error::Constraint(String)` exposes constraint text rather than an extended
-/// numeric SQLite code, this helper:
+/// Because `turso::Error::Constraint(String)` (`turso 0.9.x`) exposes constraint text rather
+/// than an extended numeric SQLite error code, this helper:
 /// 1. Delegates to [`DbErr::sql_err`] first (so native backends continue working unchanged).
 /// 2. Matches only known `sea-orm-turso-driver` wrapper prefixes on `DbErr::Exec` / `DbErr::Query`
-///    combined with Turso's canonical `UNIQUE` / `PRIMARY KEY` / `FOREIGN KEY` constraint messages.
-/// 3. Returns `None` for `NOT NULL`, `CHECK`, unknown engine errors, or arbitrary text.
+///    (including query, execute, execute_batch, and `COMMIT` lifecycle wrappers) combined with
+///    Turso's canonical `UNIQUE` / `PRIMARY KEY` / `FOREIGN KEY` constraint messages.
+/// 3. Returns `None` for `NOT NULL`, `CHECK`, unknown engine errors, or arbitrary text
+///    (matching `sea_orm::SqlErr`, which has only `UniqueConstraintViolation` and
+///    `ForeignKeyConstraintViolation`).
 ///
-/// Note: Because this relies on error strings rather than typed error codes, treat it as a
-/// best-effort convenience helper rather than a drop-in equivalent of native SQLite extended codes.
+/// # Caveats
+/// - Depends on Turso `0.9.x`'s `Constraint` message wording (guarded by live integration tests).
+/// - Because Turso currently reports SQLite trigger `RAISE(ABORT, ...)` failures through the same
+///   string-based error channel as real constraint failures, a trigger that deliberately raises a
+///   canonical message such as `'UNIQUE constraint failed: ...'` cannot be distinguished from a
+///   real constraint violation until structured error codes are exposed upstream.
 pub fn classify_sql_err(err: &DbErr) -> Option<SqlErr> {
     if let Some(native) = err.sql_err() {
         return Some(native);
@@ -94,26 +101,41 @@ pub fn classify_sql_err(err: &DbErr) -> Option<SqlErr> {
         "Turso prepare failed for execute: ",
         "Turso execute failed: ",
         "Turso execute_batch failed: ",
+        "Turso transaction error during 'commit': COMMIT failed: ",
+        "Turso transaction error during 'commit': ",
         "COMMIT failed: ",
     ];
 
-    let inner = DRIVER_PREFIXES
+    let mut inner = DRIVER_PREFIXES
         .iter()
         .find_map(|prefix| raw.strip_prefix(prefix))?;
 
-    // Turso may wrap batch or constraint messages with a leading `Constraint error: ` or
-    // `batch statement N failed: ` prefix; strip those known structural wrappers strictly.
+    // Forward-compatible strict stripping of `batch statement <digits> failed: ` (emitted by
+    // Turso's `batch()` / `transactional_batch()` APIs if ever returned through this driver).
+    if let Some(rest) = inner.strip_prefix("batch statement ") {
+        if let Some((digits, after)) = rest.split_once(" failed: ") {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                inner = after;
+            }
+        }
+    }
+
+    // Forward-compatible stripping of an optional `Constraint error: ` wrapper.
     let detail = inner
         .strip_prefix("Constraint error: ")
         .unwrap_or(inner)
         .trim();
 
-    if detail.starts_with("UNIQUE constraint failed")
-        || detail.starts_with("PRIMARY KEY constraint failed")
+    if detail == "UNIQUE constraint failed"
+        || detail.starts_with("UNIQUE constraint failed: ")
+        || detail == "PRIMARY KEY constraint failed"
+        || detail.starts_with("PRIMARY KEY constraint failed: ")
     {
         return Some(SqlErr::UniqueConstraintViolation(detail.to_string()));
     }
-    if detail.starts_with("FOREIGN KEY constraint failed") {
+    if detail == "FOREIGN KEY constraint failed"
+        || detail.starts_with("FOREIGN KEY constraint failed: ")
+    {
         return Some(SqlErr::ForeignKeyConstraintViolation(detail.to_string()));
     }
 
@@ -157,6 +179,24 @@ mod tests {
             classify_sql_err(&commit_fk),
             Some(SqlErr::ForeignKeyConstraintViolation(_))
         ));
+
+        let tx_commit_fk = DbErr::from(TursoDriverError::Transaction {
+            operation: "commit",
+            reason: "COMMIT failed: FOREIGN KEY constraint failed".to_string(),
+        });
+        assert!(matches!(
+            classify_sql_err(&tx_commit_fk),
+            Some(SqlErr::ForeignKeyConstraintViolation(_))
+        ));
+
+        let batch_wrapped = DbErr::Exec(RuntimeErr::Internal(
+            "Turso execute_batch failed: batch statement 1 failed: UNIQUE constraint failed: users.email"
+                .to_string(),
+        ));
+        assert!(matches!(
+            classify_sql_err(&batch_wrapped),
+            Some(SqlErr::UniqueConstraintViolation(_))
+        ));
     }
 
     #[test]
@@ -170,6 +210,24 @@ mod tests {
             "Turso execute failed: CHECK constraint failed: score >= 0".to_string(),
         ));
         assert!(classify_sql_err(&check).is_none());
+
+        // Malformed suffixes without canonical `: ` delimiter must NOT match.
+        let malformed_fk = DbErr::Exec(RuntimeErr::Internal(
+            "Turso execute failed: FOREIGN KEY constraint failed by policy".to_string(),
+        ));
+        assert!(classify_sql_err(&malformed_fk).is_none());
+
+        let malformed_unique = DbErr::Exec(RuntimeErr::Internal(
+            "Turso execute failed: UNIQUE constraint failed without colon".to_string(),
+        ));
+        assert!(classify_sql_err(&malformed_unique).is_none());
+
+        // Non-numeric batch index must NOT be stripped.
+        let bad_batch = DbErr::Exec(RuntimeErr::Internal(
+            "Turso execute_batch failed: batch statement abc failed: UNIQUE constraint failed: users.email"
+                .to_string(),
+        ));
+        assert!(classify_sql_err(&bad_batch).is_none());
 
         // Arbitrary application text without a known driver wrapper must NOT be misclassified.
         let misleading = DbErr::Custom("UNIQUE constraint failed: fake".to_string());

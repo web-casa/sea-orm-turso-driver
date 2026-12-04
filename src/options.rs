@@ -364,6 +364,15 @@ impl TursoConnectOptions {
                     reason: "Database path must not be empty".to_string(),
                 });
             }
+            let Some(path_str) = path.to_str() else {
+                return Err(TursoDriverError::InvalidConfig {
+                    field: "url",
+                    reason: "Database path must be valid UTF-8".to_string(),
+                });
+            };
+            if path_str == ":memory:" {
+                return Ok(DatabaseTarget::InMemory);
+            }
             return Ok(DatabaseTarget::File(path.clone()));
         }
 
@@ -652,6 +661,14 @@ mod tests {
         assert_eq!(
             from_path_ref.resolve_target().expect("borrowed PathBuf"),
             DatabaseTarget::File(PathBuf::from("/tmp/ref_path?v2.db"))
+        );
+
+        let mem_path = PathBuf::from(":memory:");
+        assert_eq!(
+            TursoConnectOptions::from(&mem_path)
+                .resolve_target()
+                .expect(":memory: PathBuf"),
+            DatabaseTarget::InMemory
         );
     }
 }

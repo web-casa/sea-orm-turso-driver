@@ -208,20 +208,40 @@ pub(crate) fn turso_value_to_sea_with_ctx(
     }
 
     // 2. Built-in rule so `sea-orm-migration`'s `seaql_migrations.applied_at: i64` works
-    //    out-of-the-box even though SQLite DDL declares it as `integer`.
-    if cfg.builtin_seaql_migrations_hint && ctx.is_seaql_migrations && lower_col == "applied_at" {
+    //    out-of-the-box even though SQLite DDL declares it as `integer`. Only applies when
+    //    `decl_type` is missing or an integer-family type so a JOIN with an unrelated TEXT/REAL
+    //    `applied_at` column is never mis-decoded.
+    let is_integer_or_empty_decl = decl_type.is_none_or(|d| {
+        let base = d.trim().split('(').next().unwrap_or("").trim();
+        base.is_empty()
+            || base.eq_ignore_ascii_case("integer")
+            || base.eq_ignore_ascii_case("int")
+            || base.eq_ignore_ascii_case("int4")
+            || base.eq_ignore_ascii_case("bigint")
+            || base.eq_ignore_ascii_case("int8")
+            || base.eq_ignore_ascii_case("mediumint")
+    });
+    if cfg.builtin_seaql_migrations_hint
+        && ctx.is_seaql_migrations
+        && lower_col == "applied_at"
+        && is_integer_or_empty_decl
+        && matches!(val, TursoValue::Integer(_) | TursoValue::Null)
+    {
         return decode_by_kind(val, ColumnValueKind::BigInt, col_name);
     }
 
     // 2b. Built-in rule so `sea-orm-migration` / `sea-schema` SQLite probe queries
-    //     (`COUNT(*) > 0 AS "has_table" | "has_column" | "has_index"` against
-    //     `sqlite_master` / `sqlite_schema` / `pragma_table_info`) decode as `Value::Bool`
-    //     instead of typeless `Value::BigInt`.
+    //     (`SELECT COUNT(*) > 0 AS "has_table" | "has_column" | "has_index" FROM ...`)
+    //     decode 0/1 integer cells as `Value::Bool` instead of typeless `Value::BigInt`.
+    //     Strictly restricted to integer `0`/`1` values so `NULL`, non-boolean integers,
+    //     or text values fall through unchanged.
     if ctx.is_schema_probe
         && decl_type.is_none_or(|d| d.trim().is_empty())
         && matches!(lower_col.as_str(), "has_table" | "has_column" | "has_index")
     {
-        return decode_by_kind(val, ColumnValueKind::Bool, col_name);
+        if let TursoValue::Integer(n @ (0 | 1)) = val {
+            return Ok(SeaValue::Bool(Some(n == 1)));
+        }
     }
 
     // 3. Declared column type from Turso `Statement::columns()`.
@@ -857,6 +877,73 @@ mod tests {
             turso_value_to_sea(TursoValue::Integer(1), None, "has_table", &cfg, false)
                 .expect("non-probe"),
             SeaValue::BigInt(Some(1))
+        );
+        // Even with probe_ctx, non-0/1 integers, NULL, TEXT, and declared-type columns are NOT coerced to Bool.
+        assert_eq!(
+            turso_value_to_sea_with_ctx(TursoValue::Integer(2), None, "has_table", &cfg, probe_ctx)
+                .expect("non-bool int 2"),
+            SeaValue::BigInt(Some(2))
+        );
+        assert_eq!(
+            turso_value_to_sea_with_ctx(
+                TursoValue::Integer(-1),
+                None,
+                "has_table",
+                &cfg,
+                probe_ctx
+            )
+            .expect("non-bool int -1"),
+            SeaValue::BigInt(Some(-1))
+        );
+        assert_eq!(
+            turso_value_to_sea_with_ctx(TursoValue::Null, None, "has_table", &cfg, probe_ctx)
+                .expect("null stays untyped null"),
+            SeaValue::String(None)
+        );
+        assert_eq!(
+            turso_value_to_sea_with_ctx(
+                TursoValue::Text("abc".to_string()),
+                None,
+                "has_table",
+                &cfg,
+                probe_ctx
+            )
+            .expect("text stays text"),
+            SeaValue::String(Some("abc".to_string()))
+        );
+        assert_eq!(
+            turso_value_to_sea_with_ctx(
+                TursoValue::Integer(1),
+                Some("integer"),
+                "has_table",
+                &cfg,
+                probe_ctx
+            )
+            .expect("declared integer stays Int"),
+            SeaValue::Int(Some(1))
+        );
+        // seaql_migrations.applied_at hint must NOT override non-integer declared types or typeless non-integer expressions.
+        assert_eq!(
+            turso_value_to_sea(
+                TursoValue::Text("2026-01-01".to_string()),
+                Some("TEXT"),
+                "applied_at",
+                &cfg,
+                true
+            )
+            .expect("text applied_at"),
+            SeaValue::String(Some("2026-01-01".to_string()))
+        );
+        assert_eq!(
+            turso_value_to_sea(
+                TursoValue::Text("unknown".to_string()),
+                None,
+                "applied_at",
+                &cfg,
+                true
+            )
+            .expect("typeless text applied_at"),
+            SeaValue::String(Some("unknown".to_string()))
         );
     }
 

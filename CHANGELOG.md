@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.2 (2026-12-05)
+
+- **Added `classify_sql_err(&DbErr) -> Option<SqlErr>`**:
+  - Best-effort classification of Turso `UNIQUE`, `PRIMARY KEY`, and `FOREIGN KEY` constraint failures into `sea_orm::SqlErr` (delegating to `DbErr::sql_err()` first, and handling query, execute, `execute_batch`, and `COMMIT` transaction wrappers with strict canonical delimiter checks).
+- **Built-in `sea-schema` SQLite probe boolean decoding**:
+  - Automatically decodes `0`/`1` results from `sea-schema`'s `SELECT COUNT(*) > 0 AS "has_table" | "has_column" | "has_index"` catalog probe queries as `Value::Bool`, while rejecting compound queries, CTEs, `JOIN`s, implicit comma joins, and non-`0`/`1` values.
+  - Tightened the built-in `seaql_migrations.applied_at -> BigInt` hint so it never coerces declared non-integer columns or typeless non-integer expressions.
+- **Connection options ergonomics & path safety**:
+  - Implemented `From<&String>` and `From<&PathBuf>` for `TursoConnectOptions`.
+  - Validated UTF-8 paths strictly in `resolve_target()` / `TursoDatabase::connect()` (removing lossy path conversion) and normalized `PathBuf::from(":memory:")` to `DatabaseTarget::InMemory`.
+- **Metadata & documentation**:
+  - Removed redundant `homepage` field from `Cargo.toml` for Rust `1.100+` lint cleanliness.
+  - Documented upstream `sea-orm 2.0.4` `proxy + sqlx-*` feature conflict, `smallint`/`u16` column type hints, `ProxyRow` `BTreeMap` key ordering, and `classify_sql_err` scope in `README.md`.
+
 ## 0.1.1 (2026-12-04)
 
 - **Hardened URL/path parsing (`TursoConnectOptions::resolve_target`)**:

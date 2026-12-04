@@ -328,4 +328,41 @@ async fn classify_sql_err_handles_live_turso_constraints() {
         .await
         .expect_err("negative score must fail");
     assert!(classify_sql_err(&check_err).is_none());
+
+    // 6. Multi-statement execute_batch hitting UNIQUE constraint
+    let batch_err = db
+        .execute_unprepared(
+            "INSERT INTO parents (id, email, score) VALUES (10, 'batch1@example.com', 1);
+             INSERT INTO parents (id, email, score) VALUES (11, 'a@example.com', 1);",
+        )
+        .await
+        .expect_err("batch duplicate email must fail");
+    assert!(
+        matches!(
+            classify_sql_err(&batch_err),
+            Some(SqlErr::UniqueConstraintViolation(_))
+        ),
+        "expected UniqueConstraintViolation on batch execute, got: {batch_err}"
+    );
+
+    // 7. Custom trigger RAISE(ABORT, ...) must NOT be misclassified as Unique/FK
+    db.execute_unprepared(
+        "CREATE TRIGGER block_reserved_email BEFORE INSERT ON parents
+         WHEN NEW.email = 'forbidden@example.com'
+         BEGIN
+             SELECT RAISE(ABORT, 'custom domain policy rejected email');
+         END;",
+    )
+    .await
+    .expect("create trigger");
+    let trigger_err = db
+        .execute_unprepared(
+            "INSERT INTO parents (id, email, score) VALUES (12, 'forbidden@example.com', 5)",
+        )
+        .await
+        .expect_err("trigger policy must abort");
+    assert!(
+        classify_sql_err(&trigger_err).is_none(),
+        "custom trigger RAISE must return None, got: {trigger_err}"
+    );
 }

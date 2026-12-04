@@ -132,6 +132,20 @@ async fn sea_schema_sqlite_probe_queries_decode_as_bool() {
     Migrator::up(&db, None).await.expect("migrator up");
 
     // Exact query shapes emitted by `sea_schema::sqlite::Sqlite::{has_table, has_column, has_index}`
+    // including `has_table`'s `FROM (SELECT ... FROM sqlite_master ...) AS "subquery"` wrapper.
+    let subq_tbl_row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) > 0 AS \"has_table\" FROM (SELECT \"name\" AS \"table_name\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"name\" <> 'sqlite_sequence' AND \"table_name\" = ?) AS \"subquery\"",
+            ["notes".into()],
+        ))
+        .await
+        .expect("subquery probe table")
+        .expect("subquery table row");
+    assert!(subq_tbl_row
+        .try_get::<bool>("", "has_table")
+        .expect("subquery bool has_table"));
+
     let tbl_row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -183,4 +197,20 @@ async fn sea_schema_sqlite_probe_queries_decode_as_bool() {
     assert!(idx_row
         .try_get::<bool>("", "has_index")
         .expect("bool has_index"));
+
+    // Negative check: non-probe projections against sqlite_master must NOT coerce integer -> bool.
+    let non_probe = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT 2 AS \"has_table\" FROM \"sqlite_master\" LIMIT 1",
+        ))
+        .await
+        .expect("non-probe query")
+        .expect("non-probe row");
+    assert_eq!(
+        non_probe
+            .try_get::<i64>("", "has_table")
+            .expect("non-probe i64"),
+        2
+    );
 }
