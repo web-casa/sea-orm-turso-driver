@@ -134,9 +134,9 @@ impl VectorF32 {
             return Err(VectorError::InvalidBlobLength { len: bytes.len() });
         };
 
-        let mut values = Vec::with_capacity(payload.len() / 4);
-        for chunk in payload.chunks_exact(4) {
-            let arr = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let (chunks, _) = payload.as_chunks::<4>();
+        let mut values = Vec::with_capacity(chunks.len());
+        for &arr in chunks {
             values.push(f32::from_le_bytes(arr));
         }
         Self::new(values)

@@ -2,7 +2,7 @@
 
 An embedded, pure-Rust **Turso (Limbo)** driver for **Sea-ORM `2.0`**, built on `sea_orm::ProxyDatabaseTrait` with **zero `[patch.crates-io]`**, **zero `libsqlite3-sys`**, **zero `mimalloc` global-allocator hijack**, and **zero `sqlx` / `rustls`** in default features.
 
-Maintained by the **Web.Casa** community under the **MIT License**.
+Maintained by the [**Web.Casa**](https://web.casa) community under the **MIT License**.
 
 ## Features
 
@@ -149,4 +149,4 @@ Once the driver and vector layer stabilize across real-world workloads, we plan 
 
 ## License
 
-[MIT](./LICENSE) © Web.Casa Contributors
+[MIT](./LICENSE) © [Web.Casa](https://web.casa) Contributors
