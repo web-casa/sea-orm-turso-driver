@@ -101,8 +101,29 @@ for row in rows {
 | `with-uuid` | Yes | `uuid::Uuid` support (`uuid_text` / `uuid`, text or 16-byte blob) |
 | `with-time` | No | `time` crate `Date` / `Time` / `PrimitiveDateTime` / `OffsetDateTime` support |
 | `with-rust_decimal` | No | `rust_decimal::Decimal` support (`real_decimal` / `real(p, s)` / `decimal`) |
-| `fts` | No | Enables `turso/fts` full-text search extension |
-| `simd` | No | Enables `turso/simd` vector SIMD acceleration (compiles C99 `simsimd`) |
+| `fts` | No | Enables `turso/fts` full-text search extension *(excluded from default docs.rs builds)* |
+| `simd` | No | Enables `turso/simd` vector SIMD acceleration (compiles C99 `simsimd`; *excluded from default docs.rs builds*) |
+
+## Benchmarks
+
+Reproducible `criterion` benchmarks are included under `benches/` (exercising only the public driver API):
+
+```sh
+cargo bench --bench turso_driver
+cargo bench --bench turso_vector --features vector
+```
+
+Single-host reference results on Linux `x86_64` (`rustc 1.96.0`, `sea-orm 2.0.4`, `turso 0.9.0-pre.8`, release profile, default features without `simd`; each read arm runs on its own isolated WAL database file and write arms reset their table between iterations):
+
+| Workload | Mode / Setup | Point Estimate (Slope) | Throughput |
+| :--- | :--- | :---: | :---: |
+| Point lookup (1,000-row WAL file DB, sequential) | `StrictSingleConnection` | `9.8 µs` | `~102.3k ops/s` |
+| Point lookup (1,000-row WAL file DB, sequential) | `WalReadPool { max_readers: 4 }` | `9.9 µs` | `~101.4k ops/s` |
+| Point lookup (1,000-row WAL file DB, 8 concurrent tasks) | `StrictSingleConnection` | `127.7 µs / 8` | `~62.7k ops/s` |
+| Point lookup (1,000-row WAL file DB, 8 concurrent tasks) | `WalReadPool { max_readers: 4 }` | `89.1 µs / 8` | `~89.8k ops/s` (`+43%`) |
+| `INSERT ... RETURNING id` (in-memory, 50 auto-commit ops) | Writer connection | `719.0 µs / 50` | `~69.5k rows/s` |
+| `with_transaction` 100-row batch insert (in-memory) | Writer connection | `851.0 µs / 100` | `~117.5k rows/s` |
+| `F32_BLOB(384)` cosine Top-10 scan (1,000 vectors) | Pure-Rust `vector` | `496.1 µs` | `~2.0k queries/s` |
 
 ## Known Limitations (Upstream `ProxyDatabaseTrait` Boundaries)
 
@@ -119,6 +140,7 @@ This crate is built on Sea-ORM `2.0`'s public `ProxyDatabaseTrait` so it works w
 6. **Transaction task affinity & lifecycle checking**:
    - A `DatabaseTransaction` is bound to the Tokio task that started it (`tokio::task::try_id()`). Do not move an open `DatabaseTransaction` across `tokio::spawn`, and avoid opening two independent top-level transactions concurrently within the same task via `tokio::join!`.
    - Prefer `TursoHandle::with_transaction(...)` over raw `db.begin()` / `txn.commit()` because `ProxyDatabaseTrait::commit` returns `()`.
+   - For `INSERT ... ON CONFLICT DO UPDATE` upserts without `RETURNING`, `last_insert_id()` relies on observing a changed SQLite `last_insert_rowid()`; if a newly inserted row reuses the exact rowid of the immediately preceding insert after deletion, prefer `RETURNING id` (Sea-ORM's `sqlite-use-returning-for-3_35` feature).
 7. **MSRV**: Rust `1.94+` (required by upstream `sea-orm 2.0.4`).
 
 ## Roadmap

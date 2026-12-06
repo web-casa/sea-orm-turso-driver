@@ -1,0 +1,140 @@
+# Automated crates.io release via OIDC Trusted Publishing.
+#
+# Bootstrap note: crates.io Trusted Publishing can only be configured after a crate's
+# initial version exists on crates.io. Perform the very first release once manually via
+# `cargo publish` with a short-lived API token, then configure Trusted Publishing on
+# crates.io for repository `web-casa/sea-orm-turso-driver`, workflow `release.yml`,
+# and environment `crates-io`. All subsequent `v*` tags publish automatically via OIDC.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Release Candidate
+    runs-on: ubuntu-latest
+    outputs:
+      crate_version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Extract crate version and verify tag alignment
+        id: meta
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [[ "$TAG" != "v$VERSION" ]]; then
+              echo "Tag '$TAG' does not match Cargo.toml version 'v$VERSION'"
+              exit 1
+            fi
+          fi
+
+      - name: Format & Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Full test matrix
+        run: |
+          cargo test --lib --tests --examples
+          cargo test --doc
+          cargo test --no-default-features --lib
+          cargo test --lib --tests --examples --all-features
+          cargo bench --no-run
+
+      - name: Docs build (docs.rs feature set)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --features vector,with-chrono,with-time,with-json,with-uuid,with-rust_decimal
+
+      - name: Audit default dependency tree
+        run: |
+          if cargo tree -e normal | grep -E "libsqlite3-sys|mimalloc|sqlx|rustls"; then
+            echo "Unexpected dependency detected in default normal dependency tree!"
+            exit 1
+          fi
+
+      - name: Verify package & publish dry-run
+        run: |
+          cargo package --list
+          cargo publish --dry-run
+
+  publish:
+    name: Publish to crates.io (OIDC Trusted Publishing)
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: crates-io
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check if version is already published on crates.io
+        id: check_existing
+        env:
+          CRATE_VERSION: ${{ needs.verify.outputs.crate_version }}
+        run: |
+          BODY_FILE=$(mktemp)
+          STATUS=$(curl -sS --max-time 15 --retry 3 --retry-delay 2 \
+            -o "$BODY_FILE" -w "%{http_code}" \
+            -A "sea-orm-turso-driver-release-workflow" \
+            "https://crates.io/api/v1/crates/sea-orm-turso-driver/${CRATE_VERSION}")
+          echo "crates.io lookup for sea-orm-turso-driver ${CRATE_VERSION}: HTTP ${STATUS}"
+          if [[ "$STATUS" == "200" ]]; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$STATUS" == "404" ]]; then
+            CRATE_BODY_FILE=$(mktemp)
+            CRATE_STATUS=$(curl -sS --max-time 15 --retry 3 --retry-delay 2 \
+              -o "$CRATE_BODY_FILE" -w "%{http_code}" \
+              -A "sea-orm-turso-driver-release-workflow" \
+              "https://crates.io/api/v1/crates/sea-orm-turso-driver")
+            echo "crates.io crate-level lookup for sea-orm-turso-driver: HTTP ${CRATE_STATUS}"
+            if [[ "$CRATE_STATUS" == "200" ]]; then
+              echo "already_published=false" >> "$GITHUB_OUTPUT"
+            elif [[ "$CRATE_STATUS" == "404" ]]; then
+              echo "::warning::Crate 'sea-orm-turso-driver' does not exist on crates.io yet. Perform the initial release once manually via 'cargo publish' and enable Trusted Publishing on crates.io."
+              echo "already_published=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "Unexpected HTTP status ${CRATE_STATUS} from crates.io crate-level API:"
+              cat "$CRATE_BODY_FILE"
+              exit 1
+            fi
+          else
+            echo "Unexpected HTTP status ${STATUS} from crates.io API:"
+            cat "$BODY_FILE"
+            exit 1
+          fi
+
+      - name: Authenticate with crates.io via OIDC
+        if: steps.check_existing.outputs.already_published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crate to crates.io
+        if: steps.check_existing.outputs.already_published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish

@@ -525,3 +525,104 @@ async fn cancelled_nested_begin_still_commits_outer_transaction_cleanly() {
     assert_eq!(handle.active_tx_depth(), 0);
     assert_eq!(list_keys(&db).await, vec!["outer_ok"]);
 }
+
+#[tokio::test]
+async fn wal_read_pool_in_tx_reads_stay_on_writer_and_routing_preserves_metadata() {
+    use sea_orm_turso_driver::ReadConsistency;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("routing.db");
+    let opts = TursoConnectOptions::from(&db_path)
+        .read_consistency(ReadConsistency::WalReadPool { max_readers: 4 });
+    let (db, handle) = TursoDatabase::connect_with_handle(opts)
+        .await
+        .expect("connect file wal");
+
+    db.execute_unprepared(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+         CREATE TABLE audit_log (msg TEXT NOT NULL);",
+    )
+    .await
+    .expect("create schema");
+
+    // Pre-seed 3 rows in `audit_log` so `audit_log` rowids (4, 5, ...) are strictly distinct
+    // from `items` rowids (1, 2, ...), ensuring trigger inserts cannot mask rowid pollution.
+    db.execute_unprepared(
+        "INSERT INTO audit_log (msg) VALUES ('seed-1');
+         INSERT INTO audit_log (msg) VALUES ('seed-2');
+         INSERT INTO audit_log (msg) VALUES ('seed-3');",
+    )
+    .await
+    .expect("seed audit_log");
+
+    // Single-statement CREATE TRIGGER with nested CASE..END must execute cleanly (not rejected as manual tx).
+    db.execute_unprepared(
+        "CREATE TRIGGER items_audit AFTER INSERT ON items
+         BEGIN
+             INSERT INTO audit_log (msg)
+             VALUES (CASE WHEN NEW.name = 'vip' THEN 'vip' ELSE 'std' END);
+         END;",
+    )
+    .await
+    .expect("create trigger with nested case");
+
+    // Single INSERT preserves exact rows_affected and last_insert_id (1, NOT audit_log rowid 4).
+    let ins = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO items (name) VALUES (?1)",
+            ["vip".into()],
+        ))
+        .await
+        .expect("insert vip");
+    assert_eq!(ins.rows_affected(), 1);
+    assert_eq!(ins.last_insert_id(), 1);
+
+    // Manual tx control MUST be rejected before param conversion / routing.
+    let manual_tx = db
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "BEGIN IMMEDIATE".to_string(),
+        ))
+        .await
+        .expect_err("manual BEGIN must be rejected");
+    assert!(manual_tx.to_string().contains("Manual transaction-control"));
+
+    // Inside a transaction on a WalReadPool connection, SELECT must stay on the writer
+    // so uncommitted writes are immediately visible (never routed to a WAL reader).
+    let seen_inside_tx = handle
+        .with_transaction::<_, sea_orm::DbErr, _, _>(|txn| async move {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO items (name) VALUES (?1)",
+                ["uncommitted".into()],
+            ))
+            .await?;
+
+            let rows = txn
+                .query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM items ORDER BY id ASC".to_string(),
+                ))
+                .await?;
+            let names: Vec<String> = rows
+                .into_iter()
+                .map(|r| r.try_get::<String>("", "name").expect("name"))
+                .collect();
+            Ok((txn, names))
+        })
+        .await
+        .expect("tx commit");
+    assert_eq!(seen_inside_tx, vec!["vip", "uncommitted"]);
+
+    // After commit, WAL readers also observe both trigger rows (3 seeded + 2 triggered = 5).
+    let audit = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt FROM audit_log".to_string(),
+        ))
+        .await
+        .expect("query audit")
+        .expect("audit row");
+    assert_eq!(audit.try_get::<i64>("", "cnt").expect("cnt"), 5);
+}

@@ -8,16 +8,19 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    name: Format, Clippy, Tests & Dependency Audit
+    name: Format, Clippy, Docs, Tests & Dependency Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -26,19 +29,33 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Unit & integration tests (default features)
-        run: cargo test
+        run: cargo test --lib --tests --examples
 
       - name: Doc tests
         run: cargo test --doc
 
       - name: Check & test --no-default-features
-        run: cargo test --no-default-features
+        run: cargo test --no-default-features --lib
 
-      - name: Test --all-features
-        run: cargo test --lib --all-features
+      - name: Single optional feature matrix
+        run: |
+          cargo test --no-default-features --features vector --lib
+          cargo test --no-default-features --features with-time --lib
+          cargo test --no-default-features --features with-rust_decimal --lib
+          cargo test --no-default-features --features with-chrono,with-json,with-uuid --lib
 
-      - name: Compile examples
-        run: cargo check --examples
+      - name: Full integration tests (--all-features)
+        run: cargo test --lib --tests --examples --all-features
+
+      - name: Docs build (exact docs.rs feature set, warnings denied)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --features vector,with-chrono,with-time,with-json,with-uuid,with-rust_decimal
+
+      - name: Compile examples & benchmarks
+        run: |
+          cargo check --examples
+          cargo bench --no-run
 
       - name: Audit default dependency tree (zero libsqlite3-sys / mimalloc / sqlx / rustls)
         run: |
@@ -46,3 +63,8 @@ jobs:
             echo "Unexpected dependency detected in default normal dependency tree!"
             exit 1
           fi
+
+      - name: Package & dry-run verification
+        run: |
+          cargo package --list
+          cargo publish --dry-run

@@ -15,11 +15,7 @@ use turso::Value as TursoValue;
 use crate::convert::{sea_value_to_turso, turso_row_to_proxy_row, RowDecodeContext};
 use crate::error::TursoDriverError;
 use crate::options::{DatabaseTarget, ReadConsistency, TursoConnectOptions, TypeMappingConfig};
-use crate::sql::{
-    contains_manual_tx_control, has_multiple_statements, is_insert_statement,
-    is_sqlite_schema_probe_query, is_strictly_read_only_sql, is_upsert_statement,
-    mentions_seaql_migrations,
-};
+use crate::sql::TokenizedSql;
 use crate::tx::TxCoordinator;
 
 /// Entry point for connecting Sea-ORM 2.0 to an embedded pure-Rust Turso database.
@@ -112,6 +108,8 @@ impl TursoDatabase {
         let handle = TursoHandle {
             coordinator,
             db: db.clone(),
+            #[cfg(test)]
+            driver,
         };
 
         Ok((db, handle))
@@ -171,6 +169,8 @@ async fn configure_connection(
 pub struct TursoHandle {
     coordinator: Arc<TxCoordinator>,
     db: DatabaseConnection,
+    #[cfg(test)]
+    driver: Arc<TursoProxyDriver>,
 }
 
 impl TursoHandle {
@@ -241,17 +241,18 @@ impl TursoProxyDriver {
         &self,
         conn: &turso::Connection,
         sql: &str,
+        tokens: &TokenizedSql<'_>,
         params: Vec<TursoValue>,
     ) -> Result<Vec<ProxyRow>, DbErr> {
-        if has_multiple_statements(sql) {
+        if tokens.has_multiple_statements() {
             return Err(DbErr::Custom(
                 "Multi-statement SQL is not supported in query(); execute statements individually"
                     .to_string(),
             ));
         }
         let decode_ctx = RowDecodeContext {
-            is_seaql_migrations: mentions_seaql_migrations(sql),
-            is_schema_probe: is_sqlite_schema_probe_query(sql),
+            is_seaql_migrations: tokens.mentions_seaql_migrations(),
+            is_schema_probe: tokens.is_sqlite_schema_probe(),
         };
         let mut stmt = conn.prepare(sql).await.map_err(|e| {
             DbErr::Query(RuntimeErr::Internal(format!(
@@ -284,9 +285,10 @@ impl TursoProxyDriver {
         &self,
         conn: &turso::Connection,
         sql: &str,
+        tokens: &TokenizedSql<'_>,
         params: Vec<TursoValue>,
     ) -> Result<ProxyExecResult, DbErr> {
-        if has_multiple_statements(sql) {
+        if tokens.has_multiple_statements() {
             if !params.is_empty() {
                 return Err(DbErr::Custom(
                     "Multi-statement SQL with bound parameters is not supported; execute statements individually".to_string(),
@@ -313,8 +315,7 @@ impl TursoProxyDriver {
         let after_rowid = conn.last_insert_rowid();
 
         let last_insert_id = if after_rowid > 0
-            && (after_rowid != before_rowid
-                || (rows_affected > 0 && is_insert_statement(sql) && !is_upsert_statement(sql)))
+            && (after_rowid != before_rowid || (rows_affected > 0 && tokens.is_plain_insert()))
         {
             after_rowid as u64
         } else {
@@ -343,7 +344,8 @@ impl TursoProxyDriver {
 #[async_trait]
 impl ProxyDatabaseTrait for SharedDriver {
     async fn query(&self, statement: Statement) -> Result<Vec<ProxyRow>, DbErr> {
-        if contains_manual_tx_control(&statement.sql) {
+        let tokens = TokenizedSql::parse(&statement.sql);
+        if tokens.contains_manual_tx_control() {
             return Err(DbErr::Custom(
                 "Manual transaction-control SQL (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE) is not permitted via raw query; use TursoHandle::with_transaction(...) or Sea-ORM's TransactionTrait instead".to_string(),
             ));
@@ -364,12 +366,14 @@ impl ProxyDatabaseTrait for SharedDriver {
         // the calling task is not inside an active transaction and readers are configured.
         if !driver.readers.is_empty()
             && !driver.coordinator.is_current_task_in_tx()
-            && is_strictly_read_only_sql(&statement.sql)
+            && tokens.is_strictly_read_only()
         {
             let idx = driver.reader_rr.fetch_add(1, Ordering::Relaxed) % driver.readers.len();
             let reader = driver.readers[idx].lock().await;
             return driver
-                .maybe_offload(|| driver.run_query_on_conn(&reader, &statement.sql, params))
+                .maybe_offload(|| {
+                    driver.run_query_on_conn(&reader, &statement.sql, &tokens, params)
+                })
                 .await;
         }
 
@@ -379,12 +383,15 @@ impl ProxyDatabaseTrait for SharedDriver {
             .await
             .map_err(DbErr::from)?;
         driver
-            .maybe_offload(|| driver.run_query_on_conn(&lease.conn, &statement.sql, params))
+            .maybe_offload(|| {
+                driver.run_query_on_conn(&lease.conn, &statement.sql, &tokens, params)
+            })
             .await
     }
 
     async fn execute(&self, statement: Statement) -> Result<ProxyExecResult, DbErr> {
-        if contains_manual_tx_control(&statement.sql) {
+        let tokens = TokenizedSql::parse(&statement.sql);
+        if tokens.contains_manual_tx_control() {
             return Err(DbErr::Custom(
                 "Manual transaction-control SQL (BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE) is not permitted via raw execute; use TursoHandle::with_transaction(...) or Sea-ORM's TransactionTrait instead".to_string(),
             ));
@@ -398,7 +405,9 @@ impl ProxyDatabaseTrait for SharedDriver {
             .await
             .map_err(DbErr::from)?;
         driver
-            .maybe_offload(|| driver.run_execute_on_conn(&lease.conn, &statement.sql, params))
+            .maybe_offload(|| {
+                driver.run_execute_on_conn(&lease.conn, &statement.sql, &tokens, params)
+            })
             .await
     }
 
@@ -425,8 +434,10 @@ impl ProxyDatabaseTrait for SharedDriver {
             .acquire_writer_lease()
             .await
             .map_err(DbErr::from)?;
+        let ping_sql = "SELECT 1 AS ok";
+        let ping_tokens = TokenizedSql::parse(ping_sql);
         let rows = driver
-            .run_query_on_conn(&lease.conn, "SELECT 1 AS ok", Vec::new())
+            .run_query_on_conn(&lease.conn, ping_sql, &ping_tokens, Vec::new())
             .await?;
         if rows.len() == 1 {
             Ok(())
@@ -435,5 +446,66 @@ impl ProxyDatabaseTrait for SharedDriver {
                 "Turso ping returned unexpected row count".to_string(),
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::ReadConsistency;
+    use sea_orm::ConnectionTrait;
+
+    #[tokio::test]
+    async fn wal_reader_rr_routes_only_non_tx_readonly_selects() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("rr_routing.db");
+        let opts = TursoConnectOptions::from(&db_path)
+            .read_consistency(ReadConsistency::WalReadPool { max_readers: 2 });
+        let (db, handle) = TursoDatabase::connect_with_handle(opts)
+            .await
+            .expect("connect");
+
+        db.execute_unprepared("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+            .await
+            .expect("ddl");
+
+        let before = handle.driver.reader_rr.load(Ordering::Relaxed);
+        assert_eq!(before, 0);
+
+        // INSERT ... RETURNING must stay on writer (reader_rr unchanged).
+        let _ = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO t (v) VALUES (?1) RETURNING id",
+                ["a".into()],
+            ))
+            .await
+            .expect("insert returning");
+        assert_eq!(handle.driver.reader_rr.load(Ordering::Relaxed), 0);
+
+        // Standalone read-only SELECT outside tx MUST dispatch to WAL reader pool.
+        let _ = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT COUNT(*) AS c FROM t".to_string(),
+            ))
+            .await
+            .expect("select");
+        assert_eq!(handle.driver.reader_rr.load(Ordering::Relaxed), 1);
+
+        // SELECT inside an active transaction MUST stay on writer (reader_rr unchanged).
+        let rr_in_tx = handle
+            .with_transaction::<_, DbErr, _, _>(|txn| async move {
+                let _ = txn
+                    .query_one_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT COUNT(*) AS c FROM t".to_string(),
+                    ))
+                    .await?;
+                Ok((txn, ()))
+            })
+            .await;
+        assert!(rr_in_tx.is_ok());
+        assert_eq!(handle.driver.reader_rr.load(Ordering::Relaxed), 1);
     }
 }

@@ -1,8 +1,95 @@
-//! Lightweight lexical SQL helpers for statement classification.
+//! Lightweight lexical SQL helpers for statement routing and guard classification.
+//!
+//! This module is a heuristic classifier—not a full SQL parser—designed to tokenize a SQL
+//! statement **once** into [`TokenizedSql`], cache `has_multiple_statements`, and reuse the
+//! token slice across classification predicates (manual transaction-control rejection,
+//! WAL read-pool routing, insert/upsert rowid detection, and `seaql_migrations` / `sea-schema`
+//! decode hints).
 //!
 //! All scanners skip single-quoted strings, double-quoted identifiers, backtick/bracket
 //! identifiers, `--` line comments, and `/* ... */` block comments so string literals or
 //! comments never misclassify a statement.
+
+/// A SQL statement tokenized once for reuse across classification predicates.
+pub(crate) struct TokenizedSql<'a> {
+    items: Vec<LexItem<'a>>,
+    multi_statement: bool,
+}
+
+impl<'a> TokenizedSql<'a> {
+    /// Lexically tokenize `sql` once into a reusable token stream.
+    pub(crate) fn parse(sql: &'a str) -> Self {
+        let items = lex_sql(sql);
+        let multi_statement = has_multiple_statements_items(&items);
+        Self {
+            items,
+            multi_statement,
+        }
+    }
+
+    /// Returns `true` if the SQL contains two or more non-empty SQL statements separated by `;`.
+    ///
+    /// Single statements with a trailing semicolon (e.g. `INSERT INTO t VALUES (1);`) and
+    /// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` blocks return `false` so they
+    /// execute via `prepare` + `execute` and preserve accurate `rows_affected` / `last_insert_id`.
+    pub(crate) fn has_multiple_statements(&self) -> bool {
+        self.multi_statement
+    }
+
+    /// Strict read-only whitelist for routing non-transactional queries to a WAL read pool.
+    ///
+    /// Because Sea-ORM routes `INSERT/UPDATE/DELETE ... RETURNING` through
+    /// `ProxyDatabaseTrait::query()`, this predicate NEVER assumes `query()` is read-only.
+    /// Only single-statement `SELECT` or `EXPLAIN QUERY PLAN SELECT` without any
+    /// mutation/DDL/transaction/PRAGMA/RETURNING keywords are admitted.
+    pub(crate) fn is_strictly_read_only(&self) -> bool {
+        !self.multi_statement && is_strictly_read_only_single(&self.items)
+    }
+
+    /// Returns `true` when the main statement is a plain `INSERT` or `REPLACE` (including
+    /// `WITH ... INSERT/REPLACE`) without an `ON CONFLICT ... DO UPDATE` clause.
+    pub(crate) fn is_plain_insert(&self) -> bool {
+        is_insert_items(&self.items) && !has_on_conflict_do_update(&self.items)
+    }
+
+    /// Returns `true` when the main statement is `INSERT` or `REPLACE` (including
+    /// `WITH ... INSERT/REPLACE`), while ignoring function names like `replace(...)` inside CTEs.
+    #[cfg(test)]
+    pub(crate) fn is_insert(&self) -> bool {
+        is_insert_items(&self.items)
+    }
+
+    /// Returns `true` when any top-level statement is a manual transaction-control statement
+    /// (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), while ignoring
+    /// `BEGIN ... END` inside `CREATE [TEMP|TEMPORARY] TRIGGER` bodies, string literals,
+    /// and comments.
+    pub(crate) fn contains_manual_tx_control(&self) -> bool {
+        contains_manual_tx_control_items(&self.items)
+    }
+
+    /// Returns `true` when an `INSERT` statement includes an `ON CONFLICT ... DO UPDATE` clause.
+    #[cfg(test)]
+    pub(crate) fn is_upsert(&self) -> bool {
+        is_insert_items(&self.items) && has_on_conflict_do_update(&self.items)
+    }
+
+    /// Returns `true` when the SQL lexically references the `seaql_migrations` table identifier
+    /// (unquoted, double-quoted, backtick-quoted, or bracket-quoted), ignoring comments, string
+    /// literals, and unrelated table names that merely contain `seaql_migrations` as a substring.
+    pub(crate) fn mentions_seaql_migrations(&self) -> bool {
+        mentions_seaql_migrations_items(&self.items)
+    }
+
+    /// Returns `true` when the SQL matches the single-statement `sea-schema` SQLite probe shape:
+    ///
+    /// - `SELECT COUNT(*) > 0 AS "has_table" FROM (SELECT ... FROM sqlite_master ...) ...`
+    /// - `SELECT COUNT(*) > 0 AS "has_table" FROM sqlite_master ...`
+    /// - `SELECT COUNT(*) > 0 AS "has_column" FROM pragma_table_info(?) ...`
+    /// - `SELECT COUNT(*) > 0 AS "has_index" FROM sqlite_master ...`
+    pub(crate) fn is_sqlite_schema_probe(&self) -> bool {
+        !self.multi_statement && is_sqlite_schema_probe_single(&self.items)
+    }
+}
 
 /// Tokenize top-level SQL keywords/delimiters while ignoring literals and comments.
 #[derive(Debug, PartialEq, Eq)]
@@ -128,16 +215,21 @@ fn lex_sql(sql: &str) -> Vec<LexItem<'_>> {
     items
 }
 
-/// Returns `true` if `sql` contains two or more non-empty SQL statements separated by `;`.
-///
-/// Single statements with a trailing semicolon (e.g. `INSERT INTO t VALUES (1);`) and
-/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` blocks return `false` so they
-/// execute via `prepare` + `execute` and preserve accurate `rows_affected` / `last_insert_id`.
-pub(crate) fn has_multiple_statements(sql: &str) -> bool {
-    let items = lex_sql(sql);
+fn is_create_trigger_header(stmt_words: &[&str; 4], len: usize) -> bool {
+    len >= 2
+        && stmt_words[0].eq_ignore_ascii_case("CREATE")
+        && (stmt_words[1].eq_ignore_ascii_case("TRIGGER")
+            || (len >= 3
+                && (stmt_words[1].eq_ignore_ascii_case("TEMP")
+                    || stmt_words[1].eq_ignore_ascii_case("TEMPORARY"))
+                && stmt_words[2].eq_ignore_ascii_case("TRIGGER")))
+}
+
+fn has_multiple_statements_items(items: &[LexItem<'_>]) -> bool {
     let mut statement_count = 0usize;
     let mut current_has_token = false;
-    let mut stmt_words: Vec<&str> = Vec::new();
+    let mut stmt_words = [""; 4];
+    let mut stmt_words_len = 0usize;
     let mut in_trigger_body = false;
     let mut case_depth: usize = 0;
 
@@ -156,22 +248,13 @@ pub(crate) fn has_multiple_statements(sql: &str) -> bool {
                         }
                     }
                 } else {
-                    if stmt_words.len() < 4 {
-                        stmt_words.push(w);
+                    if stmt_words_len < stmt_words.len() {
+                        stmt_words[stmt_words_len] = *w;
+                        stmt_words_len += 1;
                     }
-                    let is_create_trigger = stmt_words
-                        .first()
-                        .is_some_and(|w0| w0.eq_ignore_ascii_case("CREATE"))
-                        && (stmt_words
-                            .get(1)
-                            .is_some_and(|w1| w1.eq_ignore_ascii_case("TRIGGER"))
-                            || (stmt_words.get(1).is_some_and(|w1| {
-                                w1.eq_ignore_ascii_case("TEMP")
-                                    || w1.eq_ignore_ascii_case("TEMPORARY")
-                            }) && stmt_words
-                                .get(2)
-                                .is_some_and(|w2| w2.eq_ignore_ascii_case("TRIGGER"))));
-                    if is_create_trigger && w.eq_ignore_ascii_case("BEGIN") {
+                    if is_create_trigger_header(&stmt_words, stmt_words_len)
+                        && w.eq_ignore_ascii_case("BEGIN")
+                    {
                         in_trigger_body = true;
                         case_depth = 0;
                     }
@@ -180,8 +263,11 @@ pub(crate) fn has_multiple_statements(sql: &str) -> bool {
             LexItem::Semicolon => {
                 if !in_trigger_body && current_has_token {
                     statement_count += 1;
+                    if statement_count >= 2 {
+                        return true;
+                    }
                     current_has_token = false;
-                    stmt_words.clear();
+                    stmt_words_len = 0;
                 }
             }
             LexItem::QuotedIdent(_)
@@ -200,38 +286,27 @@ pub(crate) fn has_multiple_statements(sql: &str) -> bool {
     statement_count >= 2
 }
 
-/// Strict read-only whitelist for routing non-transactional queries to a WAL read pool.
-///
-/// Because Sea-ORM routes `INSERT/UPDATE/DELETE ... RETURNING` through `ProxyDatabaseTrait::query()`,
-/// this function NEVER assumes `query()` is read-only. Only single-statement `SELECT` or
-/// `EXPLAIN QUERY PLAN SELECT` without any mutation/DDL/transaction/PRAGMA/RETURNING keywords
-/// are admitted.
-pub(crate) fn is_strictly_read_only_sql(sql: &str) -> bool {
-    if has_multiple_statements(sql) {
-        return false;
-    }
-    let items = lex_sql(sql);
+fn is_strictly_read_only_single(items: &[LexItem<'_>]) -> bool {
     let Some(LexItem::Word(first)) = items.first() else {
         return false;
     };
 
-    let words: Vec<&str> = items
-        .iter()
-        .filter_map(|item| match item {
-            LexItem::Word(w) => Some(*w),
-            _ => None,
-        })
-        .collect();
+    let mut words = items.iter().filter_map(|item| match item {
+        LexItem::Word(w) => Some(*w),
+        _ => None,
+    });
 
     let allowed_start = if first.eq_ignore_ascii_case("SELECT") {
+        let _ = words.next();
         true
     } else if first.eq_ignore_ascii_case("EXPLAIN") {
+        let _ = words.next();
         words
-            .get(1)
+            .next()
             .is_some_and(|w| w.eq_ignore_ascii_case("QUERY"))
-            && words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("PLAN"))
+            && words.next().is_some_and(|w| w.eq_ignore_ascii_case("PLAN"))
             && words
-                .get(3)
+                .next()
                 .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
     } else {
         false
@@ -262,17 +337,14 @@ pub(crate) fn is_strictly_read_only_sql(sql: &str) -> bool {
         "RELEASE",
     ];
 
-    !words.iter().any(|w| {
+    !words.any(|w| {
         FORBIDDEN_KEYWORDS
             .iter()
             .any(|kw| w.eq_ignore_ascii_case(kw))
     })
 }
 
-/// Returns `true` when the main statement is `INSERT` or `REPLACE` (including `WITH ... INSERT/REPLACE`),
-/// while ignoring function names like `replace(...)` inside CTE definitions.
-pub(crate) fn is_insert_statement(sql: &str) -> bool {
-    let items = lex_sql(sql);
+fn is_insert_items(items: &[LexItem<'_>]) -> bool {
     let Some(LexItem::Word(first)) = items.first() else {
         return false;
     };
@@ -307,12 +379,9 @@ pub(crate) fn is_insert_statement(sql: &str) -> bool {
     false
 }
 
-/// Returns `true` when any top-level statement in `sql` is a manual transaction-control statement
-/// (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), while ignoring `BEGIN ... END`
-/// inside `CREATE [TEMP|TEMPORARY] TRIGGER` bodies, string literals, and comments.
-pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
-    let items = lex_sql(sql);
-    let mut stmt_words: Vec<&str> = Vec::new();
+fn contains_manual_tx_control_items(items: &[LexItem<'_>]) -> bool {
+    let mut stmt_words = [""; 4];
+    let mut stmt_words_len = 0usize;
     let mut at_stmt_start = true;
     let mut in_trigger_body = false;
     let mut case_depth: usize = 0;
@@ -344,21 +413,13 @@ pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
                         return true;
                     }
                 }
-                if stmt_words.len() < 4 {
-                    stmt_words.push(w);
+                if stmt_words_len < stmt_words.len() {
+                    stmt_words[stmt_words_len] = *w;
+                    stmt_words_len += 1;
                 }
-                let is_create_trigger = stmt_words
-                    .first()
-                    .is_some_and(|w0| w0.eq_ignore_ascii_case("CREATE"))
-                    && (stmt_words
-                        .get(1)
-                        .is_some_and(|w1| w1.eq_ignore_ascii_case("TRIGGER"))
-                        || (stmt_words.get(1).is_some_and(|w1| {
-                            w1.eq_ignore_ascii_case("TEMP") || w1.eq_ignore_ascii_case("TEMPORARY")
-                        }) && stmt_words
-                            .get(2)
-                            .is_some_and(|w2| w2.eq_ignore_ascii_case("TRIGGER"))));
-                if is_create_trigger && w.eq_ignore_ascii_case("BEGIN") {
+                if is_create_trigger_header(&stmt_words, stmt_words_len)
+                    && w.eq_ignore_ascii_case("BEGIN")
+                {
                     in_trigger_body = true;
                     case_depth = 0;
                 }
@@ -366,7 +427,7 @@ pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
             LexItem::Semicolon => {
                 if !in_trigger_body {
                     at_stmt_start = true;
-                    stmt_words.clear();
+                    stmt_words_len = 0;
                 }
             }
             LexItem::QuotedIdent(_)
@@ -384,39 +445,29 @@ pub(crate) fn contains_manual_tx_control(sql: &str) -> bool {
     false
 }
 
-/// Returns `true` when an `INSERT` statement includes an `ON CONFLICT ... DO UPDATE` upsert clause.
-pub(crate) fn is_upsert_statement(sql: &str) -> bool {
-    if !is_insert_statement(sql) {
-        return false;
-    }
-    let items = lex_sql(sql);
-    let words: Vec<&str> = items
-        .iter()
-        .filter_map(|item| match item {
-            LexItem::Word(w) => Some(*w),
-            _ => None,
-        })
-        .collect();
-
+fn has_on_conflict_do_update(items: &[LexItem<'_>]) -> bool {
+    let mut prev: Option<&str> = None;
     let mut saw_on_conflict = false;
-    for pair in words.windows(2) {
-        if pair[0].eq_ignore_ascii_case("ON") && pair[1].eq_ignore_ascii_case("CONFLICT") {
-            saw_on_conflict = true;
-        } else if saw_on_conflict
-            && pair[0].eq_ignore_ascii_case("DO")
-            && pair[1].eq_ignore_ascii_case("UPDATE")
-        {
-            return true;
+    for item in items {
+        if let LexItem::Word(w) = item {
+            if let Some(p) = prev {
+                if p.eq_ignore_ascii_case("ON") && w.eq_ignore_ascii_case("CONFLICT") {
+                    saw_on_conflict = true;
+                } else if saw_on_conflict
+                    && p.eq_ignore_ascii_case("DO")
+                    && w.eq_ignore_ascii_case("UPDATE")
+                {
+                    return true;
+                }
+            }
+            prev = Some(*w);
         }
     }
     false
 }
 
-/// Returns `true` when the SQL lexically references the `seaql_migrations` table identifier
-/// (unquoted, double-quoted, backtick-quoted, or bracket-quoted), ignoring comments, string
-/// literals, and unrelated table names that merely contain `seaql_migrations` as a substring.
-pub(crate) fn mentions_seaql_migrations(sql: &str) -> bool {
-    lex_sql(sql).into_iter().any(|item| match item {
+fn mentions_seaql_migrations_items(items: &[LexItem<'_>]) -> bool {
+    items.iter().any(|item| match item {
         LexItem::Word(ident) | LexItem::QuotedIdent(ident) => {
             ident.eq_ignore_ascii_case("seaql_migrations")
         }
@@ -424,21 +475,55 @@ pub(crate) fn mentions_seaql_migrations(sql: &str) -> bool {
     })
 }
 
-/// Returns `true` when `sql` matches the single-statement `sea-schema` SQLite probe shape:
-///
-/// - `SELECT COUNT(*) > 0 AS "has_table" FROM (SELECT ... FROM sqlite_master ...) ...`
-/// - `SELECT COUNT(*) > 0 AS "has_table" FROM sqlite_master ...`
-/// - `SELECT COUNT(*) > 0 AS "has_column" FROM pragma_table_info(?) ...`
-/// - `SELECT COUNT(*) > 0 AS "has_index" FROM sqlite_master ...`
-///
-/// Rejects multi-statement SQL, CTEs (`WITH ...`), write statements (`INSERT`/`UPDATE`/`DELETE`),
-/// `JOIN`s, `EXISTS(...)` subqueries on non-catalog tables, and arbitrary projections such as
-/// `SELECT 2 AS has_table FROM sqlite_master`.
-pub(crate) fn is_sqlite_schema_probe_query(sql: &str) -> bool {
-    if has_multiple_statements(sql) {
+fn is_sqlite_schema_probe_single(items: &[LexItem<'_>]) -> bool {
+    let is_word = |it: Option<&LexItem<'_>>, kw: &str| matches!(it, Some(LexItem::Word(w)) if w.eq_ignore_ascii_case(kw));
+    let is_ident = |it: Option<&LexItem<'_>>, name: &str| {
+        matches!(
+            it,
+            Some(LexItem::Word(w) | LexItem::QuotedIdent(w)) if w.eq_ignore_ascii_case(name)
+        )
+    };
+    let is_probe_alias = |it: Option<&LexItem<'_>>| {
+        matches!(
+            it,
+            Some(LexItem::Word(w) | LexItem::QuotedIdent(w))
+                if w.eq_ignore_ascii_case("has_table")
+                    || w.eq_ignore_ascii_case("has_column")
+                    || w.eq_ignore_ascii_case("has_index")
+        )
+    };
+    let is_catalog_table = |it: Option<&LexItem<'_>>| {
+        is_ident(it, "sqlite_master")
+            || is_ident(it, "sqlite_schema")
+            || is_ident(it, "pragma_table_info")
+    };
+
+    // Fast O(1) prefix reject: almost every non-probe query exits on the first 1-7 tokens.
+    // Exact prefix: SELECT COUNT ( * ) > 0 [AS] <has_table|has_column|has_index> FROM ...
+    if !is_word(items.first(), "SELECT")
+        || !is_word(items.get(1), "COUNT")
+        || !matches!(items.get(2), Some(LexItem::LParen))
+        || !matches!(items.get(3), Some(LexItem::Symbol(b'*')))
+        || !matches!(items.get(4), Some(LexItem::RParen))
+        || !matches!(items.get(5), Some(LexItem::Symbol(b'>')))
+        || !matches!(items.get(6), Some(LexItem::Number("0")))
+    {
         return false;
     }
-    let items = lex_sql(sql);
+
+    let mut pos = 7usize;
+    if is_word(items.get(pos), "AS") {
+        pos += 1;
+    }
+    if !is_probe_alias(items.get(pos)) {
+        return false;
+    }
+    pos += 1;
+
+    if !is_word(items.get(pos), "FROM") {
+        return false;
+    }
+    pos += 1;
 
     // Reject any comma (eliminates all implicit comma joins at any depth) and any
     // JOIN / compound / EXISTS / CTE / grouping keyword anywhere in the query.
@@ -468,54 +553,6 @@ pub(crate) fn is_sqlite_schema_probe_query(sql: &str) -> bool {
         .iter()
         .filter(|it| matches!(it, LexItem::Word(w) if w.eq_ignore_ascii_case("FROM")))
         .count();
-
-    let is_word = |it: Option<&LexItem<'_>>, kw: &str| matches!(it, Some(LexItem::Word(w)) if w.eq_ignore_ascii_case(kw));
-    let is_ident = |it: Option<&LexItem<'_>>, name: &str| {
-        matches!(
-            it,
-            Some(LexItem::Word(w) | LexItem::QuotedIdent(w)) if w.eq_ignore_ascii_case(name)
-        )
-    };
-    let is_probe_alias = |it: Option<&LexItem<'_>>| {
-        matches!(
-            it,
-            Some(LexItem::Word(w) | LexItem::QuotedIdent(w))
-                if w.eq_ignore_ascii_case("has_table")
-                    || w.eq_ignore_ascii_case("has_column")
-                    || w.eq_ignore_ascii_case("has_index")
-        )
-    };
-    let is_catalog_table = |it: Option<&LexItem<'_>>| {
-        is_ident(it, "sqlite_master")
-            || is_ident(it, "sqlite_schema")
-            || is_ident(it, "pragma_table_info")
-    };
-
-    // Match exact prefix: SELECT COUNT ( * ) > 0 [AS] <has_table|has_column|has_index> FROM ...
-    if !is_word(items.first(), "SELECT")
-        || !is_word(items.get(1), "COUNT")
-        || !matches!(items.get(2), Some(LexItem::LParen))
-        || !matches!(items.get(3), Some(LexItem::Symbol(b'*')))
-        || !matches!(items.get(4), Some(LexItem::RParen))
-        || !matches!(items.get(5), Some(LexItem::Symbol(b'>')))
-        || !matches!(items.get(6), Some(LexItem::Number("0")))
-    {
-        return false;
-    }
-
-    let mut pos = 7usize;
-    if is_word(items.get(pos), "AS") {
-        pos += 1;
-    }
-    if !is_probe_alias(items.get(pos)) {
-        return false;
-    }
-    pos += 1;
-
-    if !is_word(items.get(pos), "FROM") {
-        return false;
-    }
-    pos += 1;
 
     // Case 1: Direct FROM sqlite_master | sqlite_schema | pragma_table_info(...)
     // Must contain exactly 1 SELECT and 1 FROM (no nested subqueries anywhere in WHERE).
@@ -620,6 +657,28 @@ pub(crate) fn is_sqlite_schema_probe_query(sql: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_multiple_statements(sql: &str) -> bool {
+        TokenizedSql::parse(sql).has_multiple_statements()
+    }
+    fn is_strictly_read_only_sql(sql: &str) -> bool {
+        TokenizedSql::parse(sql).is_strictly_read_only()
+    }
+    fn is_insert_statement(sql: &str) -> bool {
+        TokenizedSql::parse(sql).is_insert()
+    }
+    fn contains_manual_tx_control(sql: &str) -> bool {
+        TokenizedSql::parse(sql).contains_manual_tx_control()
+    }
+    fn is_upsert_statement(sql: &str) -> bool {
+        TokenizedSql::parse(sql).is_upsert()
+    }
+    fn mentions_seaql_migrations(sql: &str) -> bool {
+        TokenizedSql::parse(sql).mentions_seaql_migrations()
+    }
+    fn is_sqlite_schema_probe_query(sql: &str) -> bool {
+        TokenizedSql::parse(sql).is_sqlite_schema_probe()
+    }
 
     #[test]
     fn multi_statement_detection_handles_quotes_comments_triggers_and_trailing_semicolon() {
@@ -805,5 +864,108 @@ mod tests {
         assert!(!is_sqlite_schema_probe_query(
             "SELECT COUNT(*) > 0 AS has_table FROM sqlite_master HAVING COUNT(*) > 1"
         ));
+    }
+
+    #[test]
+    fn tokenized_sql_handles_trigger_nested_case_unclosed_literals_and_edge_cases() {
+        // CREATE TEMP TRIGGER with nested CASE ... END inside body is a single statement and NOT manual tx control.
+        let nested_trigger = "\
+            CREATE TEMP TRIGGER trg_case AFTER INSERT ON t \
+            BEGIN \
+                UPDATE stats SET label = CASE WHEN NEW.v > 0 THEN 'pos' ELSE 'neg' END WHERE id = 1; \
+                INSERT INTO log VALUES (NEW.id); \
+            END;";
+        let t = TokenizedSql::parse(nested_trigger);
+        assert!(!t.has_multiple_statements());
+        assert!(!t.contains_manual_tx_control());
+        assert!(!t.is_strictly_read_only());
+
+        // Trigger followed by a top-level COMMIT MUST be detected as both multi-statement and manual tx control.
+        let trigger_then_commit = format!("{nested_trigger} COMMIT;");
+        let t2 = TokenizedSql::parse(&trigger_then_commit);
+        assert!(t2.has_multiple_statements());
+        assert!(t2.contains_manual_tx_control());
+
+        // Escaped quotes, backticks, brackets, unclosed string/comment, empty/semicolon-only SQL.
+        for empty_like in [
+            "",
+            "   ",
+            ";",
+            ";;;",
+            "-- only comment",
+            "/* unclosed block",
+        ] {
+            let te = TokenizedSql::parse(empty_like);
+            assert!(!te.has_multiple_statements(), "empty-like: {empty_like:?}");
+            assert!(
+                !te.contains_manual_tx_control(),
+                "empty-like: {empty_like:?}"
+            );
+            assert!(!te.is_strictly_read_only(), "empty-like: {empty_like:?}");
+            assert!(!te.is_insert(), "empty-like: {empty_like:?}");
+            assert!(!te.is_upsert(), "empty-like: {empty_like:?}");
+            assert!(
+                !te.mentions_seaql_migrations(),
+                "empty-like: {empty_like:?}"
+            );
+            assert!(!te.is_sqlite_schema_probe(), "empty-like: {empty_like:?}");
+        }
+
+        // Escaped quotes and unclosed trailing string literal must not panic or misclassify.
+        let escaped = TokenizedSql::parse(
+            "SELECT 'it''s; BEGIN; COMMIT' AS s, `seaql_migrations` FROM \"t\" WHERE [x] = 'unclosed; DELETE",
+        );
+        assert!(!escaped.has_multiple_statements());
+        assert!(!escaped.contains_manual_tx_control());
+        assert!(escaped.is_strictly_read_only());
+        assert!(escaped.mentions_seaql_migrations());
+        assert!(!escaped.is_sqlite_schema_probe());
+
+        // Exact differential consistency across all 7 predicates for representative edge corpus.
+        let corpus: &[(&str, [bool; 7])] = &[
+            // [multi, manual_tx, read_only, insert, upsert, migrations, probe]
+            (
+                "SELECT id FROM items WHERE id = ?1;",
+                [false, false, true, false, false, false, false],
+            ),
+            (
+                "EXPLAIN QUERY PLAN SELECT id FROM items",
+                [false, false, true, false, false, false, false],
+            ),
+            (
+                "INSERT INTO items (name) VALUES (?1) RETURNING id",
+                [false, false, false, true, false, false, false],
+            ),
+            (
+                "WITH cte AS (SELECT 1) INSERT INTO items (id) SELECT * FROM cte ON CONFLICT (id) DO UPDATE SET id = excluded.id",
+                [false, false, false, true, true, false, false],
+            ),
+            (
+                "SELECT version, applied_at FROM \"seaql_migrations\" ORDER BY version ASC",
+                [false, false, true, false, false, true, false],
+            ),
+            (
+                "SELECT COUNT(*) > 0 AS \"has_table\" FROM (SELECT \"name\" AS \"table_name\" FROM \"sqlite_master\" WHERE \"type\" = 'table' AND \"table_name\" = ?) AS \"subquery\"",
+                [false, false, true, false, false, false, true],
+            ),
+            (
+                "SELECT 1; BEGIN IMMEDIATE",
+                [true, true, false, false, false, false, false],
+            ),
+        ];
+
+        for (sql, expected) in corpus {
+            let tok = TokenizedSql::parse(sql);
+            let actual = [
+                tok.has_multiple_statements(),
+                tok.contains_manual_tx_control(),
+                tok.is_strictly_read_only(),
+                tok.is_insert(),
+                tok.is_upsert(),
+                tok.mentions_seaql_migrations(),
+                tok.is_sqlite_schema_probe(),
+            ];
+            assert_eq!(actual, *expected, "mismatch for SQL: {sql}");
+        }
     }
 }

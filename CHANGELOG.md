@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3 (2026-12-07)
+
+- **Single-tokenization SQL classification (`TokenizedSql`)**:
+  - Refactored `src/sql.rs` and `src/driver.rs` so each `query()` / `execute()` call lexically tokenizes SQL once into `TokenizedSql`, caches `has_multiple_statements`, short-circuits `is_sqlite_schema_probe` on its fixed 7-token prefix, and avoids redundant `is_insert` / `Vec<&str>` scans.
+  - Added edge-case classification tests (`CREATE TEMP TRIGGER` with nested `CASE ... END`, escaped/unclosed literals, empty/semicolon-only inputs), deterministic WAL reader-pool dispatch tests, and end-to-end WAL transaction-isolation / trigger rowid integration tests.
+- **Public API `criterion` benchmarks**:
+  - Added `benches/turso_driver.rs` (isolated-file sequential and 8-way concurrent point lookups on `StrictSingleConnection` vs `WalReadPool`, bounded `INSERT ... RETURNING` auto-commit writes, and bounded 100-row `with_transaction` batch writes) and `benches/turso_vector.rs` (384-dim `F32_BLOB` cosine top-10 search, gated on `required-features = ["vector"]`).
+- **crates.io & docs.rs release readiness**:
+  - Added `documentation`, `exclude = [".github/"]`, and pure-Rust `[package.metadata.docs.rs]` configuration (excluding optional C99 `simd` and `fts` extensions from docs.rs builds).
+  - Upgraded `.github/workflows/ci.yml` and added `.github/workflows/release.yml` (OIDC Trusted Publishing with SHA-pinned GitHub Actions, `concurrency` guard, strict `200`/`404`/fail-fast idempotency lookup, full feature matrix, `cargo doc -D warnings`, `cargo bench --no-run`, and `cargo publish --dry-run`).
+
 ## 0.1.2 (2026-12-05)
 
 - **Added `classify_sql_err(&DbErr) -> Option<SqlErr>`**:
