@@ -150,3 +150,7 @@ Once the driver and vector layer stabilize across real-world workloads, we plan 
 ## License
 
 [MIT](./LICENSE) © [Web.Casa](https://web.casa) Contributors
+
+## Sponsors
+
+Sponsored by [aat.ee](https://aat.ee) and [hicyou.com](https://hicyou.com).

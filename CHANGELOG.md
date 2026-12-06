@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4 (2026-12-07)
+
+- **Rust `1.100+` Clippy compatibility**:
+  - Updated `VectorF32::from_f32_blob` in `src/vector.rs` to use `slice::as_chunks::<4>()` instead of `chunks_exact(4)` to satisfy `clippy::chunks_exact_to_as_chunks`.
+- **Documentation**:
+  - Linked `Web.Casa` to `https://web.casa` and added the `Sponsors` section in `README.md`.
+
 ## 0.1.3 (2026-12-07)
 
 - **Single-tokenization SQL classification (`TokenizedSql`)**:
